@@ -3,6 +3,7 @@ mod app;
 mod live;
 mod music;
 mod providers;
+mod tray;
 mod ui;
 
 use crate::{app::storage, live::bilibili_live, music::audio_spectrum, ui::windowing};
@@ -20,9 +21,13 @@ fn main() {
     };
     let _runtime_guard = runtime.enter();
     audio_spectrum::start_monitor();
+    let (tray_handle, tray_commands) = match tray::start() {
+        Some((tray, commands)) => (Some(tray), Some(commands)),
+        None => (None, None),
+    };
     gpui_kit::application()
         .with_assets(assets::Assets)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
             gpui_kit::component::set_locale(&storage::load_state().settings.language);
             Theme::change(ThemeMode::Dark, None, cx);
@@ -59,10 +64,35 @@ fn main() {
                 let view = cx.new(|cx| app::Caps::new(window, cx));
                 cx.new(|cx| Root::new(view, window, cx).bg(rgba(0x00000000)))
             });
-            if let Err(err) = opened {
-                log::error!("CAPS: could not open its window: {err}");
+            match opened {
+                Ok(window) => {
+                    if let Some(mut commands) = tray_commands {
+                        let window: AnyWindowHandle = window.into();
+                        cx.spawn(async move |cx| {
+                            let mut visible = true;
+                            while let Some(command) = commands.recv().await {
+                                match command {
+                                    tray::Command::Toggle => {
+                                        visible = !visible;
+                                        let _ = window.update(cx, |_, window, _| {
+                                            tray::set_visible(window, visible);
+                                        });
+                                    }
+                                    tray::Command::Quit => {
+                                        cx.update(|app| app.quit());
+                                    }
+                                }
+                            }
+                        })
+                        .detach();
+                    }
+                }
+                Err(err) => log::error!("CAPS: could not open its window: {err}"),
             }
         });
+    if let Some(tray) = tray_handle {
+        tray.shutdown();
+    }
     drop(_runtime_guard);
     runtime.shutdown_timeout(std::time::Duration::from_secs(2));
     live::archive::shutdown();
