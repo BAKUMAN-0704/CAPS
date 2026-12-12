@@ -1635,15 +1635,21 @@ impl Caps {
                 let view = cx.new(|cx| crate::ui::ChatIsland::new(parent, window, cx));
                 cx.new(|cx| Root::new(view, window, cx).bg(rgba(0x00000000)))
             });
-            if let Ok(handle) = opened {
-                let _ = handle.update(app, |_, window, _| window.activate_window());
-            } else if let Err(error) = opened {
-                let _ = failure_parent.update(app, |main, cx| {
-                    main.chat_window_open = false;
-                    main.danmu_status = format!("Could not open chat island: {error}");
-                    cx.notify();
-                });
-            }
+            app.spawn(async move |cx| {
+                match opened.await {
+                    Ok(handle) => {
+                        let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    }
+                    Err(error) => {
+                        let _ = failure_parent.update(cx, |main, cx| {
+                            main.chat_window_open = false;
+                            main.danmu_status = format!("Could not open chat island: {error}");
+                            cx.notify();
+                        });
+                    }
+                }
+            })
+            .detach();
         });
     }
 

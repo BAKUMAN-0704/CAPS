@@ -51,44 +51,49 @@ fn main() {
             .unwrap_or("Segoe UI");
             cx.global_mut::<Theme>().font_family = family.into();
             let options = windowing::options(cx);
-            let opened = cx.open_window(options, |window, cx| {
-                window.set_window_title("CAPS");
-                // The popup is a rectangle whose visible shapes are smaller
-                // than its bounds. Its margins must carry real per-pixel alpha,
-                // or the rounded, antialiased edges would composite against an
-                // opaque plate instead of the desktop. (`windowing` hands the
-                // painted shape to the system as a window region as well, which
-                // is what keeps the non-client frame out of the picture.)
-                window.set_background_appearance(WindowBackgroundAppearance::Transparent);
-                windowing::install_mouse_handling(window);
-                let view = cx.new(|cx| app::Caps::new(window, cx));
-                cx.new(|cx| Root::new(view, window, cx).bg(rgba(0x00000000)))
-            });
-            match opened {
-                Ok(window) => {
-                    if let Some(mut commands) = tray_commands {
-                        let window: AnyWindowHandle = window.into();
-                        cx.spawn(async move |cx| {
-                            let mut visible = true;
-                            while let Some(command) = commands.recv().await {
-                                match command {
-                                    tray::Command::Toggle => {
-                                        visible = !visible;
-                                        let _ = window.update(cx, |_, window, _| {
-                                            tray::set_visible(window, visible);
-                                        });
-                                    }
-                                    tray::Command::Quit => {
-                                        cx.update(|app| app.quit());
+            cx.spawn(async move |cx| {
+                match cx
+                    .open_window(options, |window, cx| {
+                        window.set_window_title("CAPS");
+                        // The popup is a rectangle whose visible shapes are smaller
+                        // than its bounds. Its margins must carry real per-pixel alpha,
+                        // or the rounded, antialiased edges would composite against an
+                        // opaque plate instead of the desktop. (`windowing` hands the
+                        // painted shape to the system as a window region as well, which
+                        // is what keeps the non-client frame out of the picture.)
+                        window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+                        windowing::install_mouse_handling(window);
+                        let view = cx.new(|cx| app::Caps::new(window, cx));
+                        cx.new(|cx| Root::new(view, window, cx).bg(rgba(0x00000000)))
+                    })
+                    .await
+                {
+                    Ok(window) => {
+                        if let Some(mut commands) = tray_commands {
+                            let window: AnyWindowHandle = window.into();
+                            cx.spawn(async move |cx| {
+                                let mut visible = true;
+                                while let Some(command) = commands.recv().await {
+                                    match command {
+                                        tray::Command::Toggle => {
+                                            visible = !visible;
+                                            let _ = window.update(cx, |_, window, _| {
+                                                tray::set_visible(window, visible);
+                                            });
+                                        }
+                                        tray::Command::Quit => {
+                                            cx.update(|app| app.quit());
+                                        }
                                     }
                                 }
-                            }
-                        })
-                        .detach();
+                            })
+                            .detach();
+                        }
                     }
+                    Err(err) => log::error!("CAPS: could not open its window: {err}"),
                 }
-                Err(err) => log::error!("CAPS: could not open its window: {err}"),
-            }
+            })
+            .detach();
         });
     if let Some(tray) = tray_handle {
         tray.shutdown();

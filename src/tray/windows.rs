@@ -105,15 +105,17 @@ pub(super) fn run(commands: UnboundedSender<Command>, thread_id_tx: SyncSender<u
     }));
 
     let menu_events = commands;
-    MenuEvent::set_event_handler(Some(move |event: MenuEvent| match event.id().as_ref() {
-        "toggle" => {
-            let _ = menu_events.send(Command::Toggle);
-        }
-        "quit" => {
-            let _ = menu_events.send(Command::Quit);
-        }
-        _ => {}
-    }));
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(
+        move |event: MenuEvent| match event.id().as_ref() {
+            "toggle" => {
+                let _ = menu_events.send(Command::Toggle);
+            }
+            "quit" => {
+                let _ = menu_events.send(Command::Quit);
+            }
+            _ => {}
+        },
+    )));
 
     let tray = match TrayIconBuilder::new()
         .with_icon(icon)
