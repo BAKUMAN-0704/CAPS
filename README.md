@@ -1,88 +1,49 @@
 <p align="center">
-  <img src="assets/brand.svg" alt="CAPS brand logo" width="600px" height = "100px">
+  <img src="assets/brand.svg" alt="CAPS" width="600" height="100">
 </p>
 
-<p align="center">
-  <strong>一个常驻桌面顶部的轻量音乐岛：搜索、导入、播放和观察系统状态。</strong>
-</p>
+# CAPS 桌面歌词
 
-<p align="center">
-  <a href="README.en.md">English</a>
-</p>
+[English](README.en.md) · [内置播放器](docs/music-playback.md) · [歌词同步原理](docs/lyric-timing.md)
 
-<p align="center">
-  <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-f74c00?logo=rust&logoColor=white">
-  <img alt="GPUI Kit" src="https://img.shields.io/badge/GPUI_Kit-Native-7df2ca">
-  <img alt="Windows" src="https://img.shields.io/badge/Windows-Desktop-0078d4?logo=windows11&logoColor=white">
-  <img alt="Audio" src="https://img.shields.io/badge/Audio-Rodio%20%2B%20CPAL-ff69b4">
-  <img alt="Spectrum" src="https://img.shields.io/badge/Spectrum-RustFFT-7df2ca">
-  <img alt="License" src="https://img.shields.io/badge/License-MIT-white">
-</p>
+在惯用的音乐软件里播放歌曲，CAPS 会通过 Windows 系统媒体传输控件（SMTC）读取当前曲目和播放进度，自动查找同步歌词。桌面顶部的胶囊显示专辑封面和当前一句歌词。鼠标悬停展开后，可控制播放，在「歌词」页查看前后两句和播放进度。
 
-**CAPS** = **Catch All Possible Sources**，也是一颗桌面上的 capsule。空闲看系统状态，播放时看歌词、封面和频谱；鼠标悬停即可展开。
+## 使用
 
-<p align="center">
-  <a href="https://github.com/ref42/CAPS/releases/latest"><strong>下载 Windows 版</strong></a> ·
-  <a href="docs/music-playback.md">音乐与搜索说明</a> ·
-  <a href="docs/bilibili-live-danmu.md">直播互动说明</a>
-</p>
+1. 启动 `CAPS-Lyrics.exe`（自行编译时为 `caps.exe`）。首次启动默认使用中文并开启「跟随系统」。
+2. 在支持 SMTC 的播放器里播放音乐。如果一直显示「等待播放音乐」，请检查播放器设置中的「系统媒体控制」或「SMTC」。
+3. 鼠标悬停在胶囊上，使用顶部的上一首、播放或暂停、下一首、停止按钮控制当前播放器。播放器不支持的按钮会变灰。支持跳转时，还可拖动进度条，松开后跳到指定位置。
+4. 匹配失败时可点「重新查找」。点「停止跟随」可关闭系统会话读取和相应的自动查词，设置会保留。
 
-## 搜索，加入队列，开始播放
+前奏、间奏或暂未找到歌词时，胶囊显示歌名。如果有同步歌词但播放器没有提供时间轴，展开后可手动滚动阅读。
 
-网易云、QQ 音乐、酷狗、汽水音乐一起搜，也可以加载本地音乐。在线歌曲支持边下载边播放。
+按住 **Shift + 鼠标左键** 拖动胶囊即可移动。移开鼠标收起，左键单击托盘图标隐藏或显示，右键点击胶囊退出。设置页可调整大小、透明度、字体和语言。同一用户重复启动时只保留一份新版。升级前请先退出所有旧版胶囊。
 
-<table>
-  <tr>
-    <th>跨平台搜索</th>
-    <th>播放队列</th>
-  </tr>
-  <tr>
-    <td><img src="assets/screenshots/search.png" alt="搜索 Hello Adele qq，QQ 音乐结果优先显示" width="440"></td>
-    <td><img src="assets/screenshots/queue.png" alt="正在播放的歌曲、队列、列表循环和 JSON 导入导出按钮" width="440"></td>
-  </tr>
-</table>
+## 歌词来源与隐私
 
-- 搜索格式：`歌曲 [歌手] [平台]`，例如 `晴天 周杰伦 qq`。指定平台优先，其他平台结果仍保留。
-- 平台支持 `netease` / `kugou` / `qq` / `qishui` 及中文名；歌手、平台均可省略。
-- 点击搜索结果加入队列，点击队列歌曲播放。支持顺序、列表循环、单曲循环和随机播放。
-- 再次添加同一首歌曲会将已有条目移到队列末尾，不重复添加、不打断播放。顶部的播放提示条可一键跳转到当前歌曲。
-- 点击「导出」选择歌曲：支持勾选、按住拖动、Shift+点击选范围，以及全选/全不选；拖到列表边缘会自动滚动。再导出为 JSON。导入只追加新歌曲、跳过重复项；文件不包含音频。
+SMTC 提供曲目信息和时间轴。CAPS 用歌名、歌手以及可用的专辑和时长向 LRCLIB、网易云音乐查询同步歌词，未匹配时尝试 QQ 音乐和酷狗音乐。明确标记为视频或图片的会话会被跳过。未标明媒体类型的播放器也可能被识别为歌曲来源。
 
-## 调成喜欢的样子，也让直播间参与
+封面在播放时保持静止。CAPS 优先显示播放器通过 SMTC 提供的图片。如果 Spotify 缩略图的底部标志与专辑图之间有透明间隔，CAPS 只显示上方的专辑图。普通封面保持原样。
 
-<table>
-  <tr>
-    <th>常规设置</th>
-    <th>B 站直播互动</th>
-  </tr>
-  <tr>
-    <td><img src="assets/screenshots/settings.png" alt="透明度、音量、胶囊大小、模式、语言和字体设置" width="440"></td>
-    <td><img src="assets/screenshots/live-chat.png" alt="B 站直播间连接与观众点歌设置" width="440"></td>
-  </tr>
-</table>
+如果图片缺失或无法读取，CAPS 会按曲目信息向 QQ 音乐、网易云音乐和酷狗音乐查找封面。无可用图片时显示唱片图标。CAPS 在内存中保留最近 24 张播放封面，切回歌曲时可立即复用，退出后清空。
 
-调整大小、透明度和中英文字体；连接 B 站直播间后，弹幕暂时代替歌词，结束后恢复。观众发送 `点歌 晴天 周杰伦 qq` 即可点歌，点歌会立即打断普通歌曲并开始播放；正在播放点歌时，后续点歌按先后顺序等待。
+跟随系统时无需导入音频、登录账号或在 CAPS 里重新播放。查词和查找封面都不会上传音频。不同录音版本、缺失的元数据、网络状况和音乐平台收录情况都会影响结果。
 
-## 上手只需几步
+## 内置播放
 
-1. 从 [Releases](https://github.com/ref42/CAPS/releases/latest) 下载 Windows 可执行文件并运行。
-2. 悬停展开 → 搜索或加载本地音乐 → 加入队列 → 点击播放。
-3. **Shift + 左键拖动**调整位置；移开鼠标收起；**右键胶囊**退出。
+「搜索」页支持网易云、QQ 音乐、酷狗、汽水音乐和本地音乐。点击结果加入队列，点击队列中的歌曲播放。内置播放期间，胶囊显示并控制队列歌曲，暂停时保留该歌曲。停止内置播放后按原设置恢复跟随，也可在「歌词」页点击「停止内置播放并跟随系统」。CAPS 的音量设置仅影响内置播放。
 
-歌曲可用性取决于平台；本地队列需要原音频文件。更多来源限制、弹幕表情和点歌规则见上方说明。
+## 开发
 
-<details>
-<summary>开发与贡献</summary>
-
-Windows 环境需安装 Rust 和 Visual Studio C++ Build Tools。CI 使用 nightly：
+Windows x64 需要 Rust nightly、Visual Studio C++ Build Tools 和 Windows SDK。在仓库根目录执行以下命令。
 
 ```powershell
-cargo +nightly run --locked
+rustup toolchain install nightly --profile minimal
+cargo +nightly test --locked --all-targets
 cargo +nightly build --release --locked
+.\target\release\caps.exe
 ```
 
-欢迎提交 [Issue](https://github.com/ref42/CAPS/issues)；较大的改动请先讨论。感谢 GPUI Kit、Rodio、CPAL、RustFFT 及所有开源依赖的维护者。
+联网查词测试可单独运行 `cargo +nightly test --locked lookup_synced_lyrics_by_media_metadata -- --ignored`。
 
-</details>
-
-[MIT License](LICENSE)
+[代码目录](docs/source-layout.md) · [MIT License](LICENSE)

@@ -1,19 +1,21 @@
 pub(crate) mod actions;
 pub(crate) mod storage;
+mod system_lyrics;
 pub(crate) mod updater;
 
 use crate::{
+    music::artwork::{self, CoverKey, Record, RecordCache},
     music::audio::{AudioCommand, AudioPlayer, AudioState},
     music::audio_spectrum,
     music::lyrics::{self, LyricLine},
     music::mode::{MusicMode, PlayOrder},
+    music::smtc::Command as Transport,
     music::track::Track,
     ui::HoverLine,
     ui::motion::Motion,
 };
 use gpui_kit::{
     component::{
-        Root,
         input::{InputEvent, InputState},
         slider::{SliderEvent, SliderState},
     },
@@ -40,9 +42,8 @@ pub enum Message {
     QueueExported(Option<Result<usize, String>>),
     Loaded(u64, Track, Result<crate::music::audio::LoadedAudio, String>),
     Lyrics(u64, Vec<LyricLine>),
-    Cover(u64, Option<Arc<Image>>, Option<(u32, u32)>),
+    Cover(u64, Arc<Record>),
     Thumbnail(String, Option<Arc<Image>>),
-    Spin(u64, Arc<RenderImage>),
     Stats(Stats),
     Update(Result<updater::UpdateStatus, String>),
     UpdateProgress(u64, Option<u64>),
@@ -69,9 +70,7 @@ pub struct Drag {
     requested: (f32, f32),
 }
 
-/// Minimum gap between repaints. The tick samples state faster than this so
-/// hover and drag stay responsive, but painting stays at display rate.
-const PAINT_INTERVAL: Duration = Duration::from_millis(15);
+/// Input and state polling stay live even if the platform stops delivering frames.
 const TICK_INTERVAL: Duration = Duration::from_millis(8);
 /// How many shuffle jumps "previous" can walk back through.
 const SHUFFLE_HISTORY: usize = 64;
@@ -328,7 +327,7 @@ pub struct Caps {
     pub results: Vec<Track>,
     pub current_index: Option<usize>,
     pub current_track: Option<Track>,
-    chat_requests: crate::music::request_queue::Requests,
+    pub system: system_lyrics::SystemLyrics,
     pub player: Arc<AudioPlayer>,
     pub audio: AudioState,
     pub mode: MusicMode,
@@ -341,24 +340,7 @@ pub struct Caps {
     pub source: Source,
     pub query: Entity<InputState>,
     pub count: Entity<InputState>,
-    pub danmu_room: Entity<InputState>,
-    pub danmu_proxy: Entity<InputState>,
-    pub danmu_status: String,
-    pub danmu_request_status: String,
-    pub lyric_segments: Vec<crate::live::live_emotes::Segment>,
-    pub outgoing_segments: Vec<crate::live::live_emotes::Segment>,
-    pub emote_cache: crate::live::live_emotes::Cache,
-    pub settings_live_tab: bool,
     pub settings_scroll: ScrollHandle,
-    pub danmu_advanced: bool,
-    danmu_session: crate::live::live_mode::Rooms,
-    pub danmu_active_room: Option<u64>,
-    pub chat_history: Vec<crate::live::live_emotes::ChatMessage>,
-    pub chat_presence: crate::live::presence::Presence,
-    pub chat_backlog: usize,
-    pub chat_archive_error: Option<String>,
-    pub chat_window_open: bool,
-    pub chat_deleted_sc: Vec<String>,
     pub opacity_slider: Entity<SliderState>,
     pub volume_slider: Entity<SliderState>,
     pub size_slider: Entity<SliderState>,
@@ -391,16 +373,22 @@ pub struct Caps {
     pub stats: Stats,
     pub spectrum: [f32; audio_spectrum::SPECTRUM_BANDS],
     pub colors: (u32, u32),
-    pub cover: Option<Arc<Image>>,
-    pub spinning_cover: Option<Arc<RenderImage>>,
-    pub cover_turn: f32,
+    record: Option<Arc<Record>>,
+    record_cache: RecordCache,
+    cover_key: Option<CoverKey>,
+    pub cover: Option<Arc<RenderImage>>,
+    pub pulse_phase: f32,
+    cover_generation: u64,
+    cover_job: Option<tokio::task::JoinHandle<()>>,
     last_frame: Instant,
-    retired_covers: Vec<Arc<RenderImage>>,
+    frame_pending: bool,
+    cover_dirty: bool,
     thumbnails: HashMap<String, Thumbnail>,
     requested_covers: HashSet<String>,
     /// Counts up as covers are asked for, which is what orders the cache.
     thumb_clock: u64,
     pub lyric: String,
+    pub lyric_width: Option<f32>,
     pub outgoing_lyric: String,
     pub lyric_changed: Instant,
     pub pending_update: Option<updater::ReleaseUpdate>,
@@ -429,8 +417,6 @@ pub struct Caps {
     last_size: Option<(i32, i32)>,
     last_shape: Option<(i32, i32, i32, i32, i32, i32)>,
     last_scale: f32,
-    last_notify: Instant,
-    paint_due: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -482,7 +468,6 @@ impl Caps {
         self.thumbnails.insert(url, Thumbnail { image, used });
     }
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        // Closing the main capsule ends the app, including auxiliary chat windows.
         cx.on_release(|this, cx| {
             this.save();
             cx.quit();
@@ -494,16 +479,6 @@ impl Caps {
             cx.new(|cx| InputState::new(window, cx).placeholder(language.search_placeholder()));
         let count = cx.new(|cx| {
             InputState::new(window, cx).default_value(saved.settings.random_count.to_string())
-        });
-        let danmu_room = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("1747113738")
-                .default_value(saved.settings.danmu_room.clone())
-        });
-        let danmu_proxy = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("http://127.0.0.1:10808")
-                .default_value(saved.settings.danmu_proxy.clone())
         });
         let opacity_slider = cx.new(|_| {
             SliderState::new()
@@ -536,7 +511,7 @@ impl Caps {
         let player = Arc::new(AudioPlayer::spawn());
         player.send(AudioCommand::SetVolume(saved.settings.volume as f32 / 100.));
         let mut subscriptions = Vec::new();
-        for input in [&query, &count, &font_search, &danmu_room, &danmu_proxy] {
+        for input in [&query, &count, &font_search] {
             subscriptions.push(cx.subscribe_in(input, window, |this, _, event, _, cx| {
                 match event {
                     InputEvent::Focus => {
@@ -557,14 +532,6 @@ impl Caps {
                 this.search(cx);
             }
         }));
-        for input in [&danmu_room, &danmu_proxy] {
-            subscriptions.push(cx.subscribe_in(input, window, |this, _, event, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.connect_danmu(cx);
-                    cx.notify();
-                }
-            }));
-        }
         // The font search filters as you type, and Enter takes the first match so
         // the list can be driven from the keyboard alone.
         subscriptions.push(cx.subscribe_in(
@@ -613,9 +580,11 @@ impl Caps {
                             this.player.send(AudioCommand::SetVolume(value / 100.));
                         }
                         2 => this.settings.capsule_size = value.round() as u32,
-                        _ => this.player.send(AudioCommand::Seek(
-                            value as f64 * this.audio.duration / 100.,
-                        )),
+                        // A drag can generate hundreds of changes. Issue one
+                        // remote seek when the pointer is released.
+                        _ if this.system.track().is_some()
+                            && matches!(event, SliderEvent::Change(_)) => {}
+                        _ => this.transport(Transport::Seek(value as f64 * this.duration() / 100.)),
                     }
                     if kind != 3 {
                         this.persist();
@@ -632,9 +601,6 @@ impl Caps {
             let mut misses = 0u32;
             loop {
                 tokio::time::sleep(TICK_INTERVAL).await;
-                // A shared entity can be read by another window (chat). Resolve
-                // the timer through its captured window, never the entity's
-                // most recently associated window.
                 match cx
                     .update(|window, app| view.update(app, |this, cx| this.tick(window, cx)))
                     .and_then(|result| result)
@@ -698,7 +664,7 @@ impl Caps {
             queue: saved.queue,
             results: Vec::new(),
             current_index: saved.current_index,
-            chat_requests: crate::music::request_queue::Requests::default(),
+            system: system_lyrics::SystemLyrics::default(),
             current_track: None,
             player,
             audio: AudioState::default(),
@@ -709,24 +675,7 @@ impl Caps {
             source: Source::Online,
             query,
             count,
-            danmu_room,
-            danmu_proxy,
-            danmu_status: String::new(),
-            danmu_request_status: String::new(),
-            lyric_segments: Vec::new(),
-            outgoing_segments: Vec::new(),
-            emote_cache: crate::live::live_emotes::Cache::default(),
-            settings_live_tab: false,
             settings_scroll: ScrollHandle::new(),
-            danmu_advanced: false,
-            danmu_session: crate::live::live_mode::Rooms::default(),
-            danmu_active_room: None,
-            chat_history: Vec::new(),
-            chat_presence: crate::live::presence::Presence::default(),
-            chat_backlog: 0,
-            chat_archive_error: None,
-            chat_window_open: false,
-            chat_deleted_sc: Vec::new(),
             opacity_slider,
             volume_slider,
             size_slider,
@@ -753,14 +702,20 @@ impl Caps {
             spectrum: [0.08; audio_spectrum::SPECTRUM_BANDS],
             colors: (0x7df2ca, 0x34c759),
             cover: None,
-            spinning_cover: None,
-            cover_turn: 0.,
+            record: None,
+            record_cache: RecordCache::default(),
+            cover_key: None,
+            pulse_phase: 0.,
+            cover_generation: 0,
+            cover_job: None,
             last_frame: now,
-            retired_covers: Vec::new(),
+            frame_pending: false,
+            cover_dirty: false,
             thumbnails: HashMap::new(),
             requested_covers: HashSet::new(),
             thumb_clock: 0,
             lyric: String::new(),
+            lyric_width: None,
             outgoing_lyric: String::new(),
             lyric_changed: now,
             pending_update: None,
@@ -784,8 +739,6 @@ impl Caps {
             last_size: None,
             last_shape: None,
             last_scale: scale,
-            last_notify: now,
-            paint_due: true,
             _subscriptions: subscriptions,
         }
     }
@@ -889,6 +842,7 @@ impl Caps {
             }
         }
         self.font_picker = None;
+        self.lyric_width = None;
         self.persist();
         cx.notify();
     }
@@ -914,7 +868,79 @@ impl Caps {
         storage::save_state_parts(self.settings.to_owned(), &self.queue, self.current_index);
     }
     pub fn has_music(&self) -> bool {
-        self.current_track.is_some() && self.mode == MusicMode::Normal
+        self.system.track().is_some()
+            || (self.current_track.is_some() && self.mode == MusicMode::Normal)
+    }
+
+    pub fn playing(&self) -> bool {
+        self.system
+            .track()
+            .map_or(self.audio.is_playing, |track| track.playing)
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.system.track().map_or(self.audio.duration, |track| {
+            track.duration.unwrap_or(0) as f64
+        })
+    }
+
+    pub fn supports(&self, command: Transport) -> bool {
+        if let Some(track) = self.system.track() {
+            track.controls.supports(command)
+                && (!matches!(command, Transport::Seek(_))
+                    || (track.duration.is_some() && track.position().is_some()))
+        } else {
+            self.current_track.is_some()
+        }
+    }
+
+    pub fn transport(&mut self, command: Transport) {
+        if !self.supports(command) {
+            return;
+        }
+        if self.system.track().is_some() {
+            // A failed remote command must never operate on the local queue.
+            if !self.system.send(command) {
+                log::warn!("Could not queue SMTC control");
+            }
+            return;
+        }
+        match command {
+            Transport::Previous => self.step(-1),
+            Transport::Toggle => self.player.send(AudioCommand::PlayPause),
+            Transport::Next => self.step(1),
+            Transport::Stop => self.stop(),
+            Transport::Seek(position) => self.player.send(AudioCommand::Seek(position)),
+        }
+    }
+
+    pub fn update_system(&mut self) -> bool {
+        let changed = self
+            .system
+            .poll(self.settings.follow_smtc && self.current_track.is_none());
+        if self.system.artwork_changed {
+            self.refresh_cover();
+        }
+        changed
+    }
+
+    pub fn now_playing(&self) -> Option<(&str, &str)> {
+        if let Some(track) = self.system.track() {
+            return Some((&track.title, &track.artist));
+        }
+        self.current_track
+            .as_ref()
+            .map(|track| (track.name.as_str(), track.artist.as_str()))
+    }
+
+    pub fn lyric_timeline(&self) -> (&[LyricLine], Option<f64>) {
+        if let Some(track) = self.system.track() {
+            return (&self.system.lines, track.position());
+        }
+        let ready = self.current_track.is_some()
+            && !self.loading
+            && self.audio.generation == self.play_generation;
+        (&self.lyrics, ready.then_some(self.audio.position))
     }
 
     /// How wide the capsule should be for what it is showing.
@@ -932,7 +958,7 @@ impl Caps {
         if !self.has_music() {
             return crate::ui::windowing::COLLAPSED_W;
         }
-        let want = self.lyric_content_width(window, &self.lyric, &self.lyric_segments);
+        let want = self.lyric_width.unwrap_or_default();
         if want <= 0. {
             return crate::ui::windowing::EXPANDED_W;
         }
@@ -1058,26 +1084,37 @@ impl Caps {
         crate::ui::windowing::move_window(window, cx, target);
     }
 
-    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let now = Instant::now();
-        let mut dirty = false;
-        dirty |= self.update_export_drag(window);
-        if self.settings.danmu_enabled && !self.danmu_session.has_session() {
-            self.connect_danmu(cx);
-            dirty = true;
-        }
-        dirty |= self.poll_danmu(cx);
-        for image in self.retired_covers.drain(..) {
-            let _ = window.drop_image(image);
-        }
-        if self.audio.is_playing && !self.reduce_motion {
-            self.cover_turn = (self.cover_turn
-                + now.duration_since(self.last_frame).as_secs_f32()
-                    / crate::music::artwork::SPIN_SECONDS)
-                % 1.;
-            dirty = true;
+    /// The playback light and lyric transitions have their own timing.
+    /// The album image only changes when new artwork arrives.
+    pub fn prepare_frame(&mut self, window: &mut Window, now: Instant) {
+        let pulsing = !self.reduce_motion && self.playing();
+        if pulsing {
+            self.pulse_phase =
+                (self.pulse_phase + now.duration_since(self.last_frame).as_secs_f32() / 3.).fract();
         }
         self.last_frame = now;
+        if self.cover_dirty {
+            let next = self.record.as_ref().map(|record| record.image.clone());
+            if let Some(previous) = std::mem::replace(&mut self.cover, next) {
+                let _ = window.drop_image(previous);
+            }
+            self.cover_dirty = false;
+        }
+        self.frame_pending = !self.reduce_motion
+            && (pulsing
+                || self.expand_motion.animating(now)
+                || self.width_motion.animating(now)
+                || now.duration_since(self.lyric_changed) < Duration::from_millis(120)
+                || self.marquee_running()
+                || crate::ui::lyric_scrolling());
+        if self.frame_pending {
+            window.request_animation_frame();
+        }
+    }
+
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let mut dirty = self.update_export_drag(window);
         while let Ok(message) = self.rx.try_recv() {
             self.receive(message, cx);
             dirty = true;
@@ -1148,10 +1185,16 @@ impl Caps {
                 .is_none_or(|at| now.duration_since(at) > Duration::from_millis(500))
         {
             self.backdrop_at = Some(now);
-            if let Some(samples) = crate::ui::windowing::sample_backdrop(window)
-                && let Some(light) =
-                    crate::ui::set_backdrop(&samples, self.settings.opacity as f32 / 100.)
-            {
+            let alpha = self.settings.opacity as f32 / 100.;
+            // At 60% opacity even a white desktop leaves the surface dark.
+            // In this case avoid a synchronous desktop read on the paint thread.
+            let light = if alpha >= 0.60 {
+                crate::ui::set_backdrop(&[([255; 3], 1.)], alpha)
+            } else {
+                crate::ui::windowing::sample_backdrop(window)
+                    .and_then(|samples| crate::ui::set_backdrop(&samples, alpha))
+            };
+            if let Some(light) = light {
                 crate::ui::sync_theme(light, window, cx);
                 dirty = true;
             }
@@ -1187,6 +1230,9 @@ impl Caps {
         dirty |= self
             .expand_motion
             .target(if self.expanded { 1. } else { 0. }, now);
+        if self.lyric_width.is_none() {
+            self.lyric_width = Some(self.lyric_content_width(window, &self.lyric));
+        }
         let wanted_width = self.width_target(window, cx, expansion);
         dirty |= self.width_motion.target(wanted_width, now);
         // A motion that is mid-flight needs a frame even though its target has
@@ -1220,11 +1266,7 @@ impl Caps {
             }
             dirty = true;
         }
-        if audio_current
-            && self.audio.is_finished
-            && !self.loading
-            && self.current_track.is_some()
-            && !self.advance_chat_requests()
+        if audio_current && self.audio.is_finished && !self.loading && self.current_track.is_some()
         {
             match self.play_order {
                 // Repeat-one reloads the track: a streamed URL is not worth
@@ -1237,7 +1279,7 @@ impl Caps {
                 _ => self.step(1),
             }
         }
-        if self.audio.is_playing {
+        if self.playing() && (self.expanded || !self.reduce_motion) {
             dirty = true;
         }
         // A line of text that is scrolling needs frames of its own, and only the
@@ -1253,31 +1295,21 @@ impl Caps {
             }
             *value += (goal - *value) * 0.22;
         }
-        let text = {
-            // A freshly fetched lyric must not use the previous track's clock
-            // while the new source is still loading.
-            let position = if audio_current {
-                self.audio.position
-            } else {
-                0.
-            };
-            lyrics::current_lyric_line(&self.lyrics, position).unwrap_or_else(|| {
-                self.current_track
-                    .as_ref()
-                    .map(|t| t.name.to_owned())
-                    .unwrap_or_default()
-            })
-        };
-        let segments = Vec::new();
-        if self.lyric != text || self.lyric_segments != segments {
+        dirty |= self.update_system();
+        let (lines, position) = self.lyric_timeline();
+        let text = position
+            .and_then(|pos| lyrics::current_lyric_line(lines, pos))
+            .filter(|line| !line.trim().is_empty())
+            .or_else(|| self.now_playing().map(|(title, _)| title))
+            .unwrap_or_default();
+        if self.lyric != text {
+            let text = text.to_owned();
             self.outgoing_lyric = std::mem::replace(&mut self.lyric, text);
-            self.outgoing_segments = std::mem::replace(&mut self.lyric_segments, segments);
+            self.lyric_width = Some(self.lyric_content_width(window, &self.lyric));
             self.lyric_changed = now;
+            dirty = true;
         }
-        dirty |= self
-            .emote_cache
-            .update(&self.lyric_segments, &self.settings.danmu_proxy, cx);
-        if self.lyric_changed.elapsed() < Duration::from_millis(500) {
+        if !self.reduce_motion && self.lyric_changed.elapsed() < Duration::from_millis(120) {
             dirty = true;
         }
         // A line too wide for its box keeps moving after that entrance window,
@@ -1286,14 +1318,18 @@ impl Caps {
         if self.has_music() && crate::ui::lyric_scrolling() {
             dirty = true;
         }
-        if !self.slider_dragging {
-            let progress = if self.audio.duration > 0. {
-                (self.audio.position / self.audio.duration * 100.) as f32
+        if !self.slider_dragging && expansion > 0.6 && self.supports(Transport::Seek(0.)) {
+            let duration = self.duration();
+            let progress = if duration > 0. {
+                (position.unwrap_or_default() / duration * 100.).clamp(0., 100.) as f32
             } else {
                 0.
             };
-            self.seek_slider
-                .update(cx, |slider, cx| slider.set_value(progress, window, cx));
+            // set_value notifies the entire slider even on an identical value.
+            if (self.seek_slider.read(cx).value().end() - progress).abs() >= 0.01 {
+                self.seek_slider
+                    .update(cx, |slider, cx| slider.set_value(progress, window, cx));
+            }
         }
         if self
             .persist_at
@@ -1302,16 +1338,13 @@ impl Caps {
             self.save();
             self.persist_at = None;
         }
-        dirty |= self.resize_to_content(window, cx, expansion, width);
+        dirty |= self.resize_to_content(window, cx, now, width);
         self.reshape(window, now, expansion, width);
-        if dirty {
-            self.paint_due = true;
-        }
-        // Painting is coalesced to display rate even though state is sampled
-        // faster, so an animating capsule cannot outrun the compositor.
-        if self.paint_due && now.duration_since(self.last_notify) >= PAINT_INTERVAL {
-            self.paint_due = false;
-            self.last_notify = now;
+        if dirty
+            && (!self.frame_pending
+                || now.duration_since(self.last_frame) >= Duration::from_millis(50))
+        {
+            self.frame_pending = false;
             cx.notify();
         }
     }
@@ -1370,13 +1403,15 @@ impl Caps {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        expansion: f32,
+        now: Instant,
         width: f32,
     ) -> bool {
         let scale = self.settings.capsule_size as f32 / 100.;
+        // Allocate once at the start of growth. During collapse keep the
+        // backing surface until the smaller shape has settled.
         let wanted = size(
-            px(crate::ui::windowing::window_width(width) * scale),
-            px(crate::ui::windowing::window_height(expansion) * scale),
+            px(crate::ui::windowing::window_width(self.width_motion.extent(now)) * scale),
+            px(crate::ui::windowing::window_height(self.expand_motion.extent(now)) * scale),
         );
         let key = (
             wanted.width.as_f32().ceil() as i32,
@@ -1511,23 +1546,13 @@ impl Caps {
                 }
             }
             Message::Lyrics(id, lines) if id == self.play_generation => self.lyrics = lines,
-            Message::Cover(id, cover, colors) if id == self.play_generation => {
-                if let Some(cover) = cover {
-                    if let Some(track) = self.current_track.to_owned() {
-                        self.cache_thumbnail(track.cover.to_owned(), cover.to_owned(), cx);
-                    }
-                    self.cover = Some(cover);
+            Message::Cover(id, record) if id == self.cover_generation => {
+                if let Some(key) = self.cover_key.clone() {
+                    self.record_cache.insert(key, record.clone());
                 }
-                if let Some(colors) = colors {
-                    self.colors = colors;
-                }
+                self.set_record(Some(record));
             }
             Message::Thumbnail(url, Some(cover)) => self.cache_thumbnail(url, cover, cx),
-            Message::Spin(id, image) if id == self.play_generation => {
-                if let Some(old) = self.spinning_cover.replace(image) {
-                    self.retired_covers.push(old);
-                }
-            }
             Message::Stats(stats) => self.stats = stats,
             Message::Update(result) => {
                 self.update_busy = false;
@@ -1563,289 +1588,6 @@ impl Caps {
         }
     }
 
-    pub fn set_danmu_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if enabled {
-            self.connect_danmu(cx);
-        } else {
-            self.settings.danmu_enabled = false;
-            self.danmu_session = crate::live::live_mode::Rooms::default();
-            self.chat_requests.cancel_waiting();
-            self.danmu_active_room = None;
-            self.chat_presence.clear();
-            self.emote_cache.reset(cx);
-            self.danmu_status.clear();
-            self.danmu_request_status.clear();
-            self.persist();
-        }
-    }
-
-    pub fn refresh_chat_identity(&mut self, cx: &mut Context<Self>) {
-        self.danmu_session = crate::live::live_mode::Rooms::default();
-        self.chat_presence.clear();
-        self.chat_requests.cancel_waiting();
-        if self.settings.danmu_enabled {
-            self.connect_danmu(cx);
-        }
-        cx.notify();
-    }
-
-    pub fn open_chat_island(&mut self, cx: &mut Context<Self>) {
-        if self.chat_window_open {
-            return;
-        }
-        self.chat_window_open = true;
-        let parent = cx.entity().downgrade();
-        let saved_size = self.settings.chat_window_size;
-        cx.defer(move |app| {
-            if parent.upgrade().is_none() {
-                return;
-            }
-            let failure_parent = parent.clone();
-            let mut options = crate::ui::windowing::options(app);
-            // The Windows backend maps PopUp to WS_EX_TOPMOST. Floating does
-            // not set that flag. Both honor explicit bounds.
-            options.kind = WindowKind::PopUp;
-            options.focus = true;
-            options.is_movable = true;
-            options.is_resizable = true;
-            let minimum = crate::ui::windowing::chat_resize::MIN_SIZE;
-            options.window_min_size = Some(size(px(minimum.0), px(minimum.1)));
-            options.app_owns_titlebar_drag = true;
-            let display = app.primary_display().map(|display| display.bounds());
-            let available = display
-                .map(|b| (b.size.width.as_f32() - 56., b.size.height.as_f32() - 116.))
-                .unwrap_or((1280., 900.));
-            let restored = crate::ui::windowing::chat_resize::restored_size(saved_size, available);
-            let chat_size = size(px(restored.0), px(restored.1));
-            let origin = display
-                .map(|bounds| {
-                    point(
-                        // Default to a screen-side slot, independent of the
-                        // main island's saved position.
-                        bounds.origin.x + bounds.size.width - chat_size.width - px(28.),
-                        bounds.origin.y + px(88.),
-                    )
-                })
-                .unwrap_or(point(px(960.), px(88.)));
-            options.window_bounds = Some(WindowBounds::Windowed(Bounds::new(origin, chat_size)));
-            options.show = true;
-            let opened = app.open_window(options, move |window, cx| {
-                window.set_window_title("CAPS Chat");
-                window.set_background_appearance(WindowBackgroundAppearance::Transparent);
-                let view = cx.new(|cx| crate::ui::ChatIsland::new(parent, window, cx));
-                cx.new(|cx| Root::new(view, window, cx).bg(rgba(0x00000000)))
-            });
-            app.spawn(async move |cx| {
-                match opened.await {
-                    Ok(handle) => {
-                        let _ = handle.update(cx, |_, window, _| window.activate_window());
-                    }
-                    Err(error) => {
-                        let _ = failure_parent.update(cx, |main, cx| {
-                            main.chat_window_open = false;
-                            main.danmu_status = format!("Could not open chat island: {error}");
-                            cx.notify();
-                        });
-                    }
-                }
-            })
-            .detach();
-        });
-    }
-
-    pub fn connect_danmu(&mut self, cx: &mut Context<Self>) {
-        let room_text = self.danmu_room.read(cx).value().trim().to_string();
-        let proxy = self.danmu_proxy.read(cx).value().trim().to_string();
-        let room = room_text.parse::<u64>().ok().filter(|id| *id > 0);
-        let error = if room.is_none() {
-            Some(
-                self.tr("Enter a valid room ID.", "请输入有效的直播间 ID。")
-                    .to_string(),
-            )
-        } else if !proxy.is_empty() {
-            crate::live::bilibili_live::validate_proxy(&proxy)
-                .err()
-                .map(|_| {
-                    self.tr(
-                        "Use an HTTP proxy URL without credentials.",
-                        "代理需为不含账号密码的 HTTP 地址。",
-                    )
-                    .to_string()
-                })
-        } else {
-            None
-        };
-        if let Some(error) = error {
-            self.danmu_status = error;
-            if !self.danmu_session.has_session() {
-                self.settings.danmu_enabled = false;
-            }
-            return;
-        }
-        if !self
-            .danmu_session
-            .connect(room.unwrap(), (!proxy.is_empty()).then_some(proxy.clone()))
-        {
-            return;
-        }
-        self.chat_requests.cancel_waiting();
-        if self.settings.danmu_proxy != proxy {
-            self.emote_cache.reset(cx);
-        }
-        self.danmu_request_status.clear();
-        self.settings.danmu_room = room_text;
-        self.settings.danmu_proxy = proxy.clone();
-        self.settings.danmu_enabled = true;
-        self.danmu_status = if self.danmu_session.switching() {
-            self.tr("Connecting…", "正在连接…").into()
-        } else {
-            let room = self.danmu_session.active_room().unwrap_or(room.unwrap());
-            self.say(
-                format!("Connected to {room}"),
-                format!("已连接直播间 {room}"),
-            )
-        };
-        self.persist();
-    }
-
-    pub fn toggle_danmu_requests(&mut self) {
-        self.settings.danmu_requests = !self.settings.danmu_requests;
-        self.danmu_session.cancel_requests();
-        self.chat_requests.cancel_waiting();
-        self.danmu_request_status.clear();
-        self.persist();
-    }
-
-    fn poll_danmu(&mut self, cx: &mut Context<Self>) -> bool {
-        use crate::live::live_mode::Event;
-        let mut changed = false;
-        // Drain by elapsed time rather than 64 messages per tick. Bursts catch
-        // up as fast as possible while reserving time for audio/lyric rendering.
-        let deadline = Instant::now() + Duration::from_millis(2);
-        while Instant::now() < deadline {
-            let Some(event) = self.danmu_session.poll() else {
-                break;
-            };
-            changed = true;
-            match event {
-                Event::Status(text) => {
-                    self.chat_presence.clear();
-                    self.danmu_status = text;
-                }
-                Event::Connected(room) => {
-                    if self.danmu_active_room != Some(room) {
-                        self.danmu_active_room = Some(room);
-                        self.chat_history.clear();
-                        self.chat_presence.clear();
-                        self.chat_deleted_sc.clear();
-                        self.emote_cache.reset(cx);
-                        self.lyric.clear();
-                        self.outgoing_lyric.clear();
-                        self.lyric_segments.clear();
-                        self.outgoing_segments.clear();
-                    }
-                    self.danmu_status = self.say(
-                        format!("Connected to {room}"),
-                        format!("已连接直播间 {room}"),
-                    );
-                }
-                Event::DeleteSuperChats(ids) => {
-                    crate::live::live_emotes::delete_super_chats(&mut self.chat_history, &ids);
-                    self.chat_deleted_sc.extend(ids);
-                    if self.chat_deleted_sc.len() > 200 {
-                        self.chat_deleted_sc
-                            .drain(..self.chat_deleted_sc.len() - 200);
-                    }
-                }
-                Event::Chat {
-                    user,
-                    text,
-                    emotes,
-                    kind,
-                    author,
-                } => {
-                    let allows_request = kind.allows_song_request();
-                    self.chat_presence.observe(author.uid, Instant::now());
-                    let mut message =
-                        crate::live::live_emotes::ChatMessage::new(&user, &text, &emotes);
-                    message.kind = kind;
-                    message.author = author;
-                    let fresh =
-                        crate::live::live_emotes::push_history(&mut self.chat_history, message);
-                    if self.settings.danmu_requests
-                        && fresh
-                        && allows_request
-                        && !self.danmu_session.switching()
-                        && let Some(query) = crate::live::live_mode::song_request(&text)
-                    {
-                        self.danmu_request_status = match self.danmu_session.request(query.clone())
-                        {
-                            Ok(()) => self
-                                .say(format!("Requested: {query}"), format!("正在点歌：{query}")),
-                            Err(err) => self.say(
-                                err.into(),
-                                "请求过快、重复或等待队列已满，请稍后再试。".into(),
-                            ),
-                        };
-                    }
-                }
-                Event::Requested { query, result, .. } if self.settings.danmu_requests => {
-                    self.danmu_request_status = match result {
-                        Ok(track) => {
-                            let name = track.name.clone();
-                            let (index, added, start) = self.chat_requests.accept(
-                                &mut self.queue,
-                                track,
-                                self.current_track.as_ref(),
-                            );
-                            if added {
-                                // Moving an existing request to the tail shifts other rows.
-                                if let Some(current) = &self.current_track {
-                                    self.current_index = self.queue.iter().position(|track| {
-                                        track.source == current.source && track.id == current.id
-                                    });
-                                }
-                                self.shuffle_history.clear();
-                                self.queue_scroll.scroll_to_bottom();
-                                self.persist();
-                            }
-                            if start {
-                                let name = self.queue[index].name.clone();
-                                self.play_inner(index);
-                                self.say(
-                                    format!("Loading requested song: {name}…"),
-                                    format!("正在加载点播歌曲：{name}…"),
-                                )
-                            } else if added {
-                                self.say(
-                                    format!("Chat request queued: {name}"),
-                                    format!("已加入点歌队列：{name}"),
-                                )
-                            } else {
-                                self.say(
-                                    format!("Chat request active or waiting: {name}"),
-                                    format!("点歌播放中或已排队：{name}"),
-                                )
-                            }
-                        }
-                        Err(err) => self.say(
-                            format!("{query}: {err}"),
-                            format!("点歌失败（{query}）：{err}"),
-                        ),
-                    };
-                    self.status = self.danmu_request_status.clone();
-                }
-                _ => {}
-            }
-        }
-        let backlog = self.danmu_session.pending_events();
-        let archive_error = crate::live::archive::error();
-        changed |= self.chat_backlog != backlog || self.chat_archive_error != archive_error;
-        self.chat_backlog = backlog;
-        self.chat_archive_error = archive_error;
-        changed
-    }
-
     pub fn search(&mut self, cx: &mut Context<Self>) {
         self.search_generation += 1;
         let id = self.search_generation;
@@ -1875,7 +1617,7 @@ impl Caps {
             let _ = tx.send(Message::Queue(actions::random(count).await, replace));
         });
     }
-    /// Re-adding a result changes order, never the current audio or chat priority.
+    /// Re-adding a result changes order without interrupting playback.
     pub fn add_to_queue(&mut self, track: Track) {
         let name = track.name.clone();
         let previous = actions::move_or_append_track(&mut self.queue, track);
@@ -2060,39 +1802,16 @@ impl Caps {
             }
         });
     }
-    pub fn play(&mut self, index: usize) {
-        if let Some(track) = self.queue.get(index) {
-            self.chat_requests.manual_play(track);
-        }
-        self.play_inner(index);
-    }
-
-    fn advance_chat_requests(&mut self) -> bool {
-        if let Some(index) = self.chat_requests.advance(&self.queue) {
-            self.play_inner(index);
-            true
-        } else {
-            false
-        }
-    }
-
     fn playback_failed(&mut self, error: String) {
-        // A failed request must not strand later accepted requests.
-        if !self.advance_chat_requests() {
-            self.stop();
-            self.status = error;
-        } else {
-            self.danmu_request_status = self.say(
-                format!("Playback failed: {error}. Continuing the queue."),
-                format!("播放失败：{error}。继续下一首。"),
-            );
-        }
+        self.stop();
+        self.status = error;
     }
 
-    fn play_inner(&mut self, index: usize) {
+    pub fn play(&mut self, index: usize) {
         let Some(track) = self.queue.get(index).cloned() else {
             return;
         };
+        self.system.poll(false);
         self.play_generation += 1;
         if let Some(job) = self.playback_job.take() {
             job.abort();
@@ -2108,12 +1827,7 @@ impl Caps {
         // track that was playing when it was chosen.
         self.mode = self.mode.after_track_change();
         self.lyrics.clear();
-        self.cover = None;
-        self.cover_turn = 0.;
-        if let Some(old) = self.spinning_cover.take() {
-            self.retired_covers.push(old);
-        }
-        self.colors = (0x7df2ca, 0x34c759);
+        self.refresh_cover();
         self.loading = true;
         self.player.send(AudioCommand::Stop);
         let name = track.name.to_owned();
@@ -2138,60 +1852,79 @@ impl Caps {
                 actions::load_track_lyrics(&lyric_track).await,
             ));
         });
-        let tx = self.tx.to_owned();
-        let color_tx = tx.to_owned();
-        let cover_url = track.cover.to_owned();
-        tokio::spawn(async move {
-            let colors = crate::music::album_color::spectrum_colors(cover_url)
-                .await
-                .map(|(a, b)| (parse_rgb(&a), parse_rgb(&b)));
-            let _ = color_tx.send(Message::Cover(id, None, colors));
+    }
+
+    fn set_record(&mut self, record: Option<Arc<Record>>) {
+        if let (Some(old), Some(new)) = (&self.record, &record)
+            && Arc::ptr_eq(old, new)
+        {
+            return;
+        }
+        self.colors = record
+            .as_ref()
+            .and_then(|r| r.colors)
+            .unwrap_or((0x7df2ca, 0x34c759));
+        self.record = record;
+        self.cover_dirty = true;
+    }
+
+    /// Paint a cached record immediately. A late SMTC thumbnail upgrades
+    /// the same song in place without clearing its cover.
+    fn refresh_cover(&mut self) {
+        self.cover_generation += 1;
+        if let Some(job) = self.cover_job.take() {
+            job.abort();
+        }
+        let external = self.system.track().cloned();
+        let key = external.as_ref().map(CoverKey::system).or_else(|| {
+            self.current_track
+                .as_ref()
+                .filter(|t| !t.cover.is_empty())
+                .map(|t| CoverKey::Local(t.cover.clone()))
         });
-        let cached = self
-            .thumbnails
-            .get(&track.cover)
-            .map(|cached| cached.image.to_owned());
-        let spin = !self.reduce_motion;
-        tokio::spawn(async move {
-            let cover = match cached {
-                Some(cover) => Some(cover),
-                None => crate::music::artwork::load(&track.cover).await,
+        if self.cover_key != key {
+            self.cover_key = key.clone();
+            let cached = key.as_ref().and_then(|key| self.record_cache.get(key));
+            self.set_record(cached);
+        }
+        let Some(key) = key else { return };
+        let cached = self.record.clone();
+        if cached.is_some() && external.as_ref().is_none_or(|t| t.cover.is_none()) {
+            return;
+        }
+        let thumbnail = match &key {
+            CoverKey::Local(url) => self.thumbnails.get(url).map(|entry| entry.image.clone()),
+            CoverKey::System { .. } => None,
+        };
+        let tx = self.tx.clone();
+        let id = self.cover_generation;
+        self.cover_job = Some(tokio::spawn(async move {
+            let record = match (external, key) {
+                (Some(track), _) => artwork::load_system(track, cached).await,
+                (_, CoverKey::Local(url)) => artwork::load_record(url, thumbnail).await,
+                _ => None,
             };
-            let _ = tx.send(Message::Cover(id, cover.to_owned(), None));
-            // Reduced motion keeps the still artwork instead of paying for a
-            // pre-rendered rotation nobody will see.
-            if spin
-                && let Some(cover) = cover
-                && let Ok(Some(spin)) =
-                    tokio::task::spawn_blocking(move || crate::music::artwork::spin_frames(&cover))
-                        .await
-            {
-                let _ = tx.send(Message::Spin(id, spin));
+            if let Some(record) = record {
+                let _ = tx.send(Message::Cover(id, record));
             }
-        });
+        }));
     }
     pub fn stop(&mut self) {
-        self.chat_requests = crate::music::request_queue::Requests::default();
         if let Some(job) = self.playback_job.take() {
             job.abort();
         }
-        if let Some(old) = self.spinning_cover.take() {
-            self.retired_covers.push(old);
-        }
         self.play_generation += 1;
         self.player.send(AudioCommand::Stop);
-        self.current_track = None;
+        if self.current_track.take().is_some() {
+            self.refresh_cover();
+        }
         self.current_index = None;
         self.lyrics.clear();
         self.loading = false;
         self.mode = MusicMode::Silent;
-        self.cover = None;
         self.persist();
     }
     pub fn step(&mut self, direction: isize) {
-        if direction > 0 && self.advance_chat_requests() {
-            return;
-        }
         if self.queue.is_empty() {
             self.stop();
             return;
@@ -2258,14 +1991,9 @@ impl Caps {
         if index >= self.queue.len() {
             return;
         }
-        self.chat_requests.remove(&self.queue[index]);
         self.queue.remove(index);
         match self.current_index {
-            Some(i) if i == index => {
-                if !self.advance_chat_requests() {
-                    self.stop();
-                }
-            }
+            Some(i) if i == index => self.stop(),
             Some(i) if i > index => self.current_index = Some(i - 1),
             _ => {}
         }
@@ -2357,6 +2085,9 @@ impl Caps {
 
 impl Drop for Caps {
     fn drop(&mut self) {
+        if let Some(job) = self.cover_job.take() {
+            job.abort();
+        }
         if let Some(job) = self.playback_job.take() {
             job.abort();
         }
@@ -2399,20 +2130,6 @@ fn start_stats(tx: mpsc::Sender<Message>) {
             std::thread::sleep(Duration::from_secs(1));
         }
     });
-}
-
-fn parse_rgb(text: &str) -> u32 {
-    let parts: Vec<u32> = text
-        .trim_start_matches("rgb(")
-        .trim_end_matches(')')
-        .split(',')
-        .filter_map(|s| s.trim().parse().ok())
-        .collect();
-    if parts.len() == 3 {
-        (parts[0] << 16) | (parts[1] << 8) | parts[2]
-    } else {
-        0x7df2ca
-    }
 }
 
 #[cfg(test)]

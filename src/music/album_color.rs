@@ -1,26 +1,5 @@
-pub async fn spectrum_colors(cover_url: String) -> Option<(String, String)> {
-    let bytes = if cover_url.starts_with("file:///") {
-        std::fs::read(file_url_path(&cover_url)?).ok()?
-    } else {
-        reqwest::get(cover_url)
-            .await
-            .ok()?
-            .bytes()
-            .await
-            .ok()?
-            .to_vec()
-    };
-    tokio::task::spawn_blocking(move || extract_colors(&bytes))
-        .await
-        .ok()
-        .flatten()
-}
-
-fn extract_colors(bytes: &[u8]) -> Option<(String, String)> {
-    let image = image::load_from_memory(bytes)
-        .ok()?
-        .thumbnail(48, 48)
-        .to_rgba8();
+pub fn extract_colors(pixels: &image::RgbaImage) -> Option<(u32, u32)> {
+    let image = image::imageops::thumbnail(pixels, 48, 48);
     let mut total_weight = 0.0_f32;
     let mut red = 0.0_f32;
     let mut green = 0.0_f32;
@@ -80,7 +59,7 @@ fn extract_colors(bytes: &[u8]) -> Option<(String, String)> {
         return None;
     };
     let highlight = lift_color(accent, 0.46);
-    Some((css_rgb(highlight), css_rgb(accent)))
+    Some((packed_rgb(highlight), packed_rgb(accent)))
 }
 
 fn normalize_color(red: f32, green: f32, blue: f32) -> [u8; 3] {
@@ -119,21 +98,14 @@ fn channel(value: f32) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-fn css_rgb(color: [u8; 3]) -> String {
-    format!("rgb({}, {}, {})", color[0], color[1], color[2])
-}
-
-fn file_url_path(url: &str) -> Option<std::path::PathBuf> {
-    let raw = url.strip_prefix("file:///")?;
-    let decoded = urlencoding::decode(raw).ok()?;
-    Some(std::path::PathBuf::from(decoded.replace('/', "\\")))
+fn packed_rgb([r, g, b]: [u8; 3]) -> u32 {
+    u32::from_be_bytes([0, r, g, b])
 }
 
 #[cfg(test)]
 mod tests {
     use super::extract_colors;
-    use image::{ImageBuffer, ImageFormat, Rgba};
-    use std::io::Cursor;
+    use image::{ImageBuffer, Rgba};
 
     #[test]
     fn extracts_neutral_colors_from_monochrome_cover() {
@@ -144,15 +116,8 @@ mod tests {
             }
         }
 
-        let mut bytes = Vec::new();
-        assert!(
-            image
-                .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
-                .is_ok()
-        );
-        let colors = extract_colors(&bytes).expect("monochrome cover should produce colors");
-
-        assert_ne!(colors.0, "rgb(125, 242, 202)");
-        assert_ne!(colors.1, "rgb(52, 199, 89)");
+        let colors = extract_colors(&image).expect("monochrome cover should produce colors");
+        assert_ne!(colors.0, 0x7df2ca);
+        assert_ne!(colors.1, 0x34c759);
     }
 }

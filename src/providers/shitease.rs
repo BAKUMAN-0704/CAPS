@@ -262,6 +262,11 @@ pub async fn search_shitease_songs(
     Ok(playable)
 }
 
+/// Lyric lookups need catalogue IDs, even for tracks that CAPS cannot stream.
+pub async fn search_metadata(keywords: &str, limit: u32) -> Result<Vec<ShiteaseSong>, String> {
+    search_direct(&client()?, keywords, limit.clamp(1, 99)).await
+}
+
 pub async fn get_shitease_song_url(
     id: String,
     quality: Option<String>,

@@ -1,6 +1,6 @@
 # 音乐搜索与播放 / Music search and playback
 
-搜索页仅保留 **在线 / 本地** 两个入口。已移除媒体链接导入、视频解析器及登录会话设置。Bilibili 直播弹幕和点歌功能独立保留。旧队列 JSON 仍可读取，但不再解析旧视频条目的远程音轨。
+使用外部播放器时，在「歌词」页开启「跟随系统」即可。要在 CAPS 内播放歌曲，请使用「搜索」页的 **在线 / 本地** 入口。旧队列 JSON 仍可读取，但不再解析旧视频条目的远程音轨。
 
 ## 搜索
 
@@ -20,7 +20,7 @@
 
 ## 播放
 
-网易云、QQ 音乐、酷狗和汽水音乐共用边下载边播放流程，包括队列点击、上一首/下一首、循环、自动续播及空闲时的弹幕点歌。已完成缓存和本地文件直接播放。停止或切歌会取消未完成的下载，只有下载完整且初始解码成功的文件才成为缓存。
+网易云、QQ 音乐、酷狗和汽水音乐共用边下载边播放流程，包括队列点击、上一首/下一首、循环和自动续播。已完成缓存和本地文件直接播放。停止或切歌会取消未完成的下载，只有下载完整且初始解码成功的文件才成为缓存。
 
 服务器支持 HTTP Range 时优先请求跳转位置，否则顺序下载；向前跳转可能等待。缓冲静音不会推进歌曲时间。文件末尾的索引和慢速网络可能增加首次等待时间。
 
@@ -33,14 +33,14 @@
 - 独立静音窗口检查了输入选区和焦点边框。
 
 ```powershell
-cargo test --locked --offline --bin caps --example music_playback
-cargo clippy --locked --offline --bin caps --example music_playback -- -D warnings
-cargo run --locked --example music_playback -- qishui 晴天
+cargo +nightly test --locked --offline --bin caps --example music_playback
+cargo +nightly clippy --locked --offline --bin caps --example music_playback -- -D warnings
+cargo +nightly run --locked --example music_playback -- qishui 晴天
 ```
 
 ## English
 
-The search page has **Online / Local** only. Video-link import, its resolvers, and session settings have been removed. Bilibili live chat and song requests remain separate features. Old queue files stay readable, but remote video tracks are no longer resolved.
+For external playback, enable **Follow system** on the Lyrics tab. For built-in playback, use the **Online / Local** options on the search page. Old queue files stay readable, but remote video tracks are no longer resolved.
 
 Use `song [artist] [platform]`. The trailing platform (`netease`, `neteast`, `kugou`, `qq`, `qqmusic`, `qishui`, or its Chinese alias) is a ranking preference, not a filter. `platform:qq` and `@qq` also work. All four services receive the remaining song/artist query. The preferred provider appears first; all other results and each provider's relevance order are preserved. Quoted trailing words remain literal.
 

@@ -5,8 +5,8 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
 const MAX_PERSISTED_QUEUE: usize = 500;
-pub const CHAT_FONT_MIN: u32 = 12;
-pub const CHAT_FONT_MAX: u32 = 28;
+const DEFAULT_TAB: &str = "lyrics";
+const DEFAULT_LANGUAGE: &str = "zh";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -20,14 +20,12 @@ pub struct AppSettings {
     pub capsule_size: u32,
     pub random_count: u32,
     pub active_tab: String,
+    pub follow_smtc: bool,
     pub local_music_folder: String,
     pub language: String,
     /// Top-left of the window, in physical pixels, after the user dragged the
     /// capsule. `None` means "top centre of the primary display".
     pub window_position: Option<(f32, f32)>,
-    /// Chat's client size in logical pixels, independent of the main capsule.
-    pub chat_window_size: Option<(f32, f32)>,
-    pub chat_font_size: u32,
     /// Latin/UI family override. `None` keeps the platform's own UI face.
     pub latin_font: Option<String>,
     /// Han family override. `None` keeps the platform's Han companion for the
@@ -35,10 +33,6 @@ pub struct AppSettings {
     pub han_font: Option<String>,
     /// What plays after the current track ends; see `mode::PlayOrder`.
     pub play_order: String,
-    pub danmu_enabled: bool,
-    pub danmu_room: String,
-    pub danmu_proxy: String,
-    pub danmu_requests: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -56,19 +50,14 @@ impl Default for AppSettings {
             volume: 100,
             capsule_size: 100,
             random_count: 50,
-            active_tab: "search".to_string(),
+            active_tab: DEFAULT_TAB.to_string(),
+            follow_smtc: true,
             local_music_folder: String::new(),
-            language: "en".to_string(),
+            language: DEFAULT_LANGUAGE.to_string(),
             window_position: None,
-            chat_window_size: None,
-            chat_font_size: 14,
             latin_font: None,
             han_font: None,
             play_order: "all".to_string(),
-            danmu_enabled: false,
-            danmu_room: String::new(),
-            danmu_proxy: String::new(),
-            danmu_requests: true,
         }
     }
 }
@@ -89,13 +78,15 @@ impl AppSettings {
         self.opacity = self.opacity.min(100);
         self.volume = self.volume.clamp(0, 100);
         self.capsule_size = self.capsule_size.clamp(85, 150);
-        self.chat_font_size = self.chat_font_size.clamp(CHAT_FONT_MIN, CHAT_FONT_MAX);
         self.random_count = self.random_count.clamp(1, 999);
-        if !matches!(self.active_tab.as_str(), "search" | "queue" | "settings") {
-            self.active_tab = "search".to_string();
+        if !matches!(
+            self.active_tab.as_str(),
+            "lyrics" | "search" | "queue" | "settings"
+        ) {
+            self.active_tab = DEFAULT_TAB.to_string();
         }
         if !matches!(self.language.as_str(), "en" | "zh") {
-            self.language = "en".to_string();
+            self.language = DEFAULT_LANGUAGE.to_string();
         }
         self.latin_font = normalized_family(self.latin_font);
         self.han_font = normalized_family(self.han_font);
@@ -224,6 +215,29 @@ fn app_dir() -> Option<PathBuf> {
     Some(base.join("CAPS"))
 }
 
+/// Only a held lock indicates another instance. The empty file can outlive
+/// a crash, and closing the guard automatically releases the lock.
+#[cfg(windows)]
+pub fn lock_instance() -> std::io::Result<Option<fs::File>> {
+    let dir = app_dir().ok_or_else(|| std::io::Error::other("No application directory"))?;
+    fs::create_dir_all(&dir)?;
+    lock_instance_file(&dir.join("instance.lock"))
+}
+
+#[cfg(windows)]
+fn lock_instance_file(path: &std::path::Path) -> std::io::Result<Option<fs::File>> {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
 fn state_path() -> Option<PathBuf> {
     Some(app_dir()?.join("state.json"))
 }
@@ -236,65 +250,63 @@ fn song_cache_path() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
-    fn old_settings_leave_live_chat_disconnected() {
-        let settings: AppSettings = serde_json::from_str(r#"{"language":"zh"}"#).unwrap();
-        assert!(!settings.danmu_enabled);
-        assert!(settings.danmu_room.is_empty());
-        assert!(settings.danmu_proxy.is_empty());
-        assert_eq!(settings.chat_window_size, None);
-        assert_eq!(settings.chat_font_size, 14);
+    fn instance_lock_rejects_duplicates_and_allows_restart() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("caps-{}-{nonce}.lock", std::process::id()));
+        let first = lock_instance_file(&path).unwrap().unwrap();
+        assert!(lock_instance_file(&path).unwrap().is_none());
+        drop(first);
+        let restarted = lock_instance_file(&path).unwrap().unwrap();
+        drop(restarted);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
-    fn chat_size_and_font_are_saved_independently_of_the_capsule() {
-        let settings = AppSettings {
-            chat_window_size: Some((640., 720.)),
-            chat_font_size: 22,
-            capsule_size: 120,
-            ..AppSettings::default()
-        };
-        let restored: AppSettings =
-            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
-        let restored = restored.normalized();
-        assert_eq!(restored.chat_window_size, Some((640., 720.)));
-        assert_eq!(restored.chat_font_size, 22);
-        assert_eq!(restored.capsule_size, 120);
-        assert_eq!(
-            AppSettings {
-                chat_font_size: 0,
-                ..settings.clone()
-            }
-            .normalized()
-            .chat_font_size,
-            CHAT_FONT_MIN
-        );
-        assert_eq!(
-            AppSettings {
-                chat_font_size: 200,
-                ..settings
-            }
-            .normalized()
-            .chat_font_size,
-            CHAT_FONT_MAX
-        );
+    fn missing_or_invalid_settings_open_lyrics_in_chinese() {
+        for input in [r#"{}"#, r#"{"active_tab":"unknown","language":"unknown"}"#] {
+            let settings = serde_json::from_str::<AppSettings>(input)
+                .unwrap()
+                .normalized();
+            assert!(settings.follow_smtc);
+            assert_eq!(settings.active_tab, "lyrics");
+            assert_eq!(settings.language, "zh");
+        }
     }
 
     #[test]
-    fn remembers_live_room_mode_proxy_and_request_choice() {
+    fn old_state_keeps_preferences_and_queue_and_enables_smtc() {
+        let input = r#"{
+            "settings":{"island_size":120,"active_tab":"queue","language":"en","obsolete":true},
+            "queue":[{"id":"123","name":"Song","artist":"Artist","album":"","cover":""}],
+            "current_index":0
+        }"#;
+        let state = serde_json::from_str::<AppState>(input)
+            .unwrap()
+            .normalized();
+        assert!(state.settings.follow_smtc);
+        assert_eq!(state.settings.capsule_size, 120);
+        assert_eq!(state.settings.active_tab, "queue");
+        assert_eq!(state.settings.language, "en");
+        assert_eq!(state.current_index, Some(0));
+        assert_eq!(state.queue[0].id, "123");
+        assert!(!serde_json::to_string(&state).unwrap().contains("obsolete"));
+    }
+
+    #[test]
+    fn remembers_disabling_smtc_on_the_lyrics_tab() {
         let settings = AppSettings {
-            danmu_enabled: true,
-            danmu_room: "1747113738".into(),
-            danmu_proxy: "http://127.0.0.1:10808".into(),
-            danmu_requests: false,
+            follow_smtc: false,
             ..AppSettings::default()
         };
-        let restored: AppSettings =
-            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
-        let restored = restored.normalized();
-        assert!(restored.danmu_enabled);
-        assert_eq!(restored.danmu_room, settings.danmu_room);
-        assert_eq!(restored.danmu_proxy, settings.danmu_proxy);
-        assert!(!restored.danmu_requests);
+        let state = persisted_state(settings, &[], None);
+        let restored: AppState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(!restored.settings.follow_smtc);
+        assert_eq!(restored.settings.active_tab, "lyrics");
     }
 }

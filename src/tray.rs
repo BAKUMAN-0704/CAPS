@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use gpui_kit::Window;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 #[cfg(target_os = "windows")]
 mod windows;

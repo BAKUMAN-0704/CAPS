@@ -10,8 +10,8 @@ pub(crate) mod windowing;
 
 use crate::{
     app::{Caps, FontSlot, Source},
-    music::audio::AudioCommand,
     music::mode::{MusicMode, PlayOrder},
+    music::smtc::Command as Transport,
     ui::formatting::format_rate,
     ui::windowing::*,
 };
@@ -24,8 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-mod chat;
-pub use chat::ChatIsland;
+mod lyrics_panel;
 
 // ---------------------------------------------------------------- palette ---
 //
@@ -282,13 +281,9 @@ fn type_size(base: f32, s: f32) -> f32 {
     (base * s).max(FLOOR)
 }
 
-/// The live light's breath, from 0 to 1.
-///
-/// Three breaths ride each turn of the record, so the light shares the cover's
-/// clock instead of starting a timer of its own: it freezes with the record
-/// when playback pauses or reduced motion is on.
-fn breath(turn: f32) -> f32 {
-    (turn * std::f32::consts::TAU * 3.).cos() * 0.5 + 0.5
+/// Brightness of the playback light over one three-second cycle.
+fn breath(phase: f32) -> f32 {
+    (phase * std::f32::consts::TAU).cos() * 0.5 + 0.5
 }
 
 /// Size of a drawn icon, before the capsule scale. Held level with `BODY`, so an
@@ -1031,6 +1026,7 @@ fn row_button(
 impl Render for Caps {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
+        self.prepare_frame(window, now);
         let e = self.expand_motion.value(now);
         let s = self.settings.capsule_size as f32 / 100.;
         window.set_rem_size(px(14. * s));
@@ -1085,9 +1081,10 @@ impl Render for Caps {
                     )
                     .into_any_element()
             })
-            .when(self.has_music() && e > 0.6, |d| {
-                d.child(self.seek_bar(e, s, width, cx))
-            });
+            .when(
+                self.has_music() && e > 0.6 && self.supports(Transport::Seek(0.)),
+                |d| d.child(self.seek_bar(e, s, width, cx)),
+            );
         let mut stage = column()
             .id("caps-stage")
             .relative()
@@ -1128,6 +1125,7 @@ impl Render for Caps {
             let tab = self.settings.active_tab.as_str();
             let tabs = segmented(s).children(
                 [
+                    ("lyrics", self.tr("Lyrics", "歌词")),
                     ("search", self.tr("Search", "搜索")),
                     ("queue", self.tr("Queue", "队列")),
                     ("settings", self.tr("Settings", "设置")),
@@ -1152,6 +1150,7 @@ impl Render for Caps {
                 }),
             );
             let content = match tab {
+                "lyrics" => self.lyrics_panel(s, cx),
                 "queue" => self.queue_panel(s, cx),
                 "settings" => self.settings_panel(s, cx),
                 _ => self.search_panel(s, cx),
@@ -1332,18 +1331,12 @@ impl Caps {
 
     /// A small red light in the capsule's leading margin, before the artwork.
     ///
-    /// It sits in the padding rather than in the content row, so the breathing
-    /// light never takes width away from the title or lyric — the line that is
-    /// already tight. `motion.md › Best practices`: "Add motion purposefully,
-    /// supporting the experience without overshadowing it." Three slow breaths
-    /// per record turn are enough to read as alive; the play button, the
-    /// spectrum and the seek bar still carry the state on their own, and with
-    /// reduced motion the light is a still dot.
+    /// It sits in the padding so its pulse leaves the lyric width unchanged.
     fn live_dot(&self, s: f32) -> Div {
         let pulse = if self.reduce_motion {
             1.
         } else {
-            breath(self.cover_turn)
+            breath(self.pulse_phase)
         };
         let dot = 6. * s;
         let halo = dot + 5. * s * pulse;
@@ -1386,9 +1379,7 @@ impl Caps {
     }
 
     fn music_header(&self, e: f32, s: f32, window: &Window, cx: &mut Context<Self>) -> Div {
-        // `music_header` is only reached for a playing track. Falling back to
-        // the idle capsule keeps a bad frame from taking the window down.
-        let Some(track) = self.current_track.as_ref() else {
+        let Some((title, artist)) = self.now_playing() else {
             return self.stats_header(s);
         };
         // Only the collapsed header shows the lyric; while the panel is open the
@@ -1401,17 +1392,7 @@ impl Caps {
             .rounded_full()
             .overflow_hidden()
             .bg(rgb(0x14352f));
-        // The record spins while it plays; with reduced motion it stays still,
-        // which is the fade-instead-of-motion substitution from
-        // accessibility.md › Cognitive.
-        if let Some(image) = if self.reduce_motion {
-            None
-        } else {
-            self.spinning_cover.as_ref()
-        } {
-            let frame = (self.cover_turn * crate::music::artwork::SPIN_FRAMES as f32) as usize
-                % crate::music::artwork::SPIN_FRAMES;
-            let image = image.to_owned();
+        if let Some(image) = self.cover.clone() {
             cover = cover.child(
                 canvas(
                     |_, _, _| (),
@@ -1421,20 +1402,43 @@ impl Caps {
                             bounds,
                             Corners::all(px(diameter / 2.)),
                             image,
-                            frame,
+                            0,
                             false,
                         );
                     },
                 )
                 .size_full(),
             );
-        } else if let Some(image) = self.cover.to_owned() {
-            cover = cover.child(
-                img(image)
-                    .size_full()
-                    .rounded_full()
-                    .object_fit(ObjectFit::Cover),
-            );
+        } else {
+            // A record label also covers the interval before the player's
+            // thumbnail arrives, without looking like another play button.
+            cover = cover
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_1()
+                .border_color(rgba(0x7df2ca40))
+                .child(
+                    row()
+                        .justify_center()
+                        .size(px(diameter * 0.76))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgba(0x7df2ca55))
+                        .child(
+                            row()
+                                .justify_center()
+                                .size(px(diameter * 0.39))
+                                .rounded_full()
+                                .bg(rgb(0x7df2ca))
+                                .child(
+                                    div()
+                                        .size(px(diameter * 0.11))
+                                        .rounded_full()
+                                        .bg(rgb(0x14352f)),
+                                ),
+                        ),
+                );
         }
         let mut copy = column()
             .id("capsule-copy")
@@ -1456,7 +1460,7 @@ impl Caps {
         if e > 0.5 {
             copy = copy.child(scroll_line(
                 TITLE_SLOT,
-                track.name.to_owned(),
+                title.to_owned(),
                 LineStyle {
                     size: TITLE * s,
                     color: text(),
@@ -1471,7 +1475,7 @@ impl Caps {
         if e > 0.7 {
             copy = copy.child(scroll_line(
                 ARTIST_SLOT,
-                track.artist.to_owned(),
+                artist.to_owned(),
                 LineStyle {
                     size: type_size(LABEL, s),
                     color: text_secondary(),
@@ -1491,61 +1495,48 @@ impl Caps {
             .child(copy);
         if e > 0.6 {
             let revealed = ((e - 0.6) / 0.4).clamp(0., 1.);
-            let controls = row()
-                .child(
-                    icon_button(
-                        "prev",
-                        mark(Mark::Previous, MARK_SIZE * s),
-                        self.tr("Previous track", "上一首"),
-                        s,
-                    )
-                    .on_click(cx.listener(|this, _, _, _| this.step(-1))),
-                )
-                .child(
-                    icon_button(
-                        "pause",
-                        mark(
-                            if self.audio.is_playing {
-                                Mark::Pause
-                            } else {
-                                Mark::Play
-                            },
-                            MARK_SIZE * s,
-                        ),
-                        if self.audio.is_playing {
-                            self.tr("Pause", "暂停")
-                        } else {
-                            self.tr("Play", "播放")
-                        },
-                        s,
-                    )
-                    .text_color(rgb(if self.audio.is_playing {
-                        accent()
+            let playing = self.playing();
+            let actions = [
+                (
+                    "prev",
+                    Transport::Previous,
+                    Mark::Previous,
+                    self.tr("Previous track", "上一首"),
+                ),
+                (
+                    "pause",
+                    Transport::Toggle,
+                    if playing { Mark::Pause } else { Mark::Play },
+                    if playing {
+                        self.tr("Pause", "暂停")
                     } else {
-                        text()
-                    }))
-                    .on_click(
-                        cx.listener(|this, _, _, _| this.player.send(AudioCommand::PlayPause)),
-                    ),
-                )
-                .child(
-                    icon_button(
-                        "next",
-                        mark(Mark::Next, MARK_SIZE * s),
-                        self.tr("Next track", "下一首"),
-                        s,
-                    )
-                    .on_click(cx.listener(|this, _, _, _| this.step(1))),
-                )
-                .child(
-                    icon_button(
-                        "stop",
-                        mark(Mark::Stop, MARK_SIZE * s),
-                        self.tr("Stop", "停止"),
-                        s,
-                    )
-                    .on_click(cx.listener(|this, _, _, _| this.stop())),
-                );
+                        self.tr("Play", "播放")
+                    },
+                ),
+                (
+                    "next",
+                    Transport::Next,
+                    Mark::Next,
+                    self.tr("Next track", "下一首"),
+                ),
+                ("stop", Transport::Stop, Mark::Stop, self.tr("Stop", "停止")),
+            ];
+            let controls =
+                row().children(actions.into_iter().map(|(id, command, glyph, label)| {
+                    let enabled = self.supports(command);
+                    icon_button(id, mark(glyph, MARK_SIZE * s), label, s)
+                        .text_color(rgb(if playing && command == Transport::Toggle {
+                            accent()
+                        } else {
+                            text()
+                        }))
+                        .opacity(if enabled { 1. } else { 0.32 })
+                        .when(enabled, |button| {
+                            button.on_click(cx.listener(move |this, _, _, _| {
+                                this.transport(command);
+                            }))
+                        })
+                }));
             // Grouped with the spectrum at a tighter gap than the row's own:
             // that is what moves the transport right and hands the width back to
             // the title and artist, which are the lines that get clipped.
@@ -1560,7 +1551,7 @@ impl Caps {
             // trailing edge.
             content = content.child(self.spectrum_view(s));
         }
-        if self.audio.is_playing {
+        if self.playing() {
             content = content.child(self.live_dot(s));
         }
         content
@@ -1638,43 +1629,15 @@ impl Caps {
             )
     }
 
-    /// Measure the same text runs and image slots used by the lyric view.
-    pub fn lyric_content_width(
-        &self,
-        window: &Window,
-        text: &str,
-        segments: &[crate::live::live_emotes::Segment],
-    ) -> f32 {
-        let text_width = |text: &str| {
-            lyric_want(
-                window,
-                self.latin_family(),
-                self.han_fallbacks.to_owned(),
-                text,
-            )
-        };
-        if segments.is_empty() {
-            return text_width(text);
-        }
-        segments
-            .iter()
-            .map(|segment| match segment {
-                crate::live::live_emotes::Segment::Text(text) => text_width(text),
-                crate::live::live_emotes::Segment::Emote(emote) => {
-                    match self.emote_cache.state(&emote.url) {
-                        crate::live::live_emotes::ImageState::Failed => text_width(&emote.text),
-                        // Keep the same geometry before and after the image arrives.
-                        _ => {
-                            20. * (emote.width as f32 / emote.height.max(1) as f32).clamp(0.5, 4.)
-                                + 2.
-                        }
-                    }
-                }
-            })
-            .sum()
+    pub fn lyric_content_width(&self, window: &Window, text: &str) -> f32 {
+        lyric_want(
+            window,
+            self.latin_family(),
+            self.han_fallbacks.to_owned(),
+            text,
+        )
     }
 
-    /// Lyrics remain a single shaped run. Live chat splits only at image boundaries.
     /// Long lines shrink to the legibility floor, then scroll to reveal the full name/text.
     fn lyric_view(&self, s: f32, window: &Window) -> Div {
         let elapsed = self.lyric_changed.elapsed().as_secs_f32();
@@ -1697,56 +1660,20 @@ impl Caps {
             .font_weight(SEMIBOLD)
             .overflow_hidden();
         for (text, outgoing) in [(&self.outgoing_lyric, true), (&self.lyric, false)] {
-            if text.is_empty() || (outgoing && elapsed > 0.3) {
+            if text.is_empty() || (outgoing && (elapsed >= 0.12 || self.reduce_motion)) {
                 continue;
             }
-            let segments = if outgoing {
-                &self.outgoing_segments
+            let want = if outgoing {
+                self.lyric_content_width(window, text)
             } else {
-                &self.lyric_segments
-            };
-            let want = self.lyric_content_width(window, text, segments) * s;
+                self.lyric_width
+                    .unwrap_or_else(|| self.lyric_content_width(window, text))
+            } * s;
             let (lyric_size, overflow) = lyric_fit(want, room, base, floor);
-            let mut content = row().flex_shrink_0().whitespace_nowrap();
-            if segments.is_empty() {
-                content = content.child(text.to_owned());
-            } else {
-                for segment in segments {
-                    content = match segment {
-                        crate::live::live_emotes::Segment::Text(text) => {
-                            content.child(div().flex_shrink_0().child(text.clone()))
-                        }
-                        crate::live::live_emotes::Segment::Emote(emote) => {
-                            let height = 20. * lyric_size / LYRIC;
-                            let width = height
-                                * (emote.width as f32 / emote.height.max(1) as f32).clamp(0.5, 4.);
-                            match self.emote_cache.state(&emote.url) {
-                                crate::live::live_emotes::ImageState::Ready(image) => content
-                                    .child(
-                                        img(image)
-                                            .h(px(height))
-                                            .w(px(width))
-                                            .mx(px(lyric_size / LYRIC))
-                                            .flex_shrink_0()
-                                            .object_fit(ObjectFit::Contain),
-                                    ),
-                                crate::live::live_emotes::ImageState::Loading => content.child(
-                                    div()
-                                        .h(px(height))
-                                        .w(px(width))
-                                        .mx(px(lyric_size / LYRIC))
-                                        .flex_shrink_0()
-                                        .rounded(px(3. * s))
-                                        .bg(rgba(well())),
-                                ),
-                                crate::live::live_emotes::ImageState::Failed => {
-                                    content.child(div().flex_shrink_0().child(emote.text.clone()))
-                                }
-                            }
-                        }
-                    };
-                }
-            }
+            let content = row()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .child(text.to_owned());
             if overflow > 0. {
                 scrolling = true;
             }
@@ -2804,93 +2731,6 @@ impl Caps {
             .child(control)
     }
 
-    fn danmu_settings(&self, s: f32, cx: &mut Context<Self>) -> Div {
-        let connected = self.settings.danmu_enabled;
-        column().gap(px(18. * s))
-            .child(column().gap(px(5. * s))
-                .child(div().font_weight(SEMIBOLD).text_size(px(TITLE * s))
-                    .child(self.tr("Bilibili live chat", "B 站直播聊天")))
-                .child(div().text_size(px(type_size(LABEL, s))).child(self.tr(
-                    "Chat in its own floating window. Lyrics stay in the main capsule.",
-                    "弹幕显示在独立悬浮窗，主胶囊保留歌词。",
-                ))))
-            .child(column().gap(px(8. * s))
-                .child(div().font_weight(MEDIUM).child(self.tr("Room ID", "直播间 ID")))
-                .child(row().gap(px(8. * s))
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.danmu_room)))
-                    .child(button("apply-live-room", if connected {
-                        self.tr("Apply", "应用")
-                    } else { self.tr("Connect", "连接") }, !connected, s)
-                        .h(px(34. * s)).min_w(px(64. * s))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.connect_danmu(cx);
-                            cx.notify();
-                        }))))
-                .child(row().gap(px(8. * s)).items_start()
-                    .child(div().flex_1().min_w_0().text_size(px(type_size(LABEL, s)))
-                        .child(if self.danmu_status.is_empty() {
-                            self.tr("Enter a room ID to connect.", "输入直播间 ID 后连接。").to_owned()
-                        } else { self.danmu_status.clone() }))
-                    .when(connected, |d| d.child(button("toggle-live-chat", self.tr("Disconnect", "断开"), false, s)
-                        .h(px(28. * s))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_danmu_enabled(false, cx);
-                            cx.notify();
-                        }))))))
-            .child(column().gap(px(7. * s))
-                .child(button("open-chat-island", if self.chat_window_open {
-                    self.tr("Chat window is open", "聊天窗口已打开")
-                } else { self.tr("Open chat window", "打开聊天悬浮窗") }, true, s)
-                    .w_full().h(px(38. * s))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_chat_island(cx);
-                        cx.notify();
-                    })))
-                .child(div().text_size(px(type_size(LABEL, s))).child(self.tr(
-                    "Always visible. Drag its header to place it anywhere.",
-                    "始终置顶，按住窗口标题即可自由移动。",
-                ))))
-            .child(column().gap(px(8. * s)).pt(px(16. * s))
-                .border_t_1().border_color(rgba(hairline()))
-                .child(row().justify_between()
-                    .child(div().font_weight(SEMIBOLD).child(self.tr("Song requests", "观众点歌")))
-                    .child(button("danmu-requests", if self.settings.danmu_requests {
-                        self.tr("On", "已开启")
-                    } else { self.tr("Off", "已关闭") }, self.settings.danmu_requests, s)
-                        .min_w(px(64. * s)).h(px(30. * s))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_danmu_requests();
-                            cx.notify();
-                        }))))
-                .child(div().text_size(px(type_size(LABEL, s))).child(self.tr(
-                    "点歌 song [artist] [platform]",
-                    "点歌 歌曲 [歌手] [平台]",
-                )))
-                .child(div().text_size(px(type_size(LABEL, s))).child(self.tr(
-                    "Switches from regular music. Requests then play in arrival order.",
-                    "切换当前普通歌曲，之后按收到顺序播放点歌。",
-                )))
-                .when(!self.danmu_request_status.is_empty(), |d| d.child(div()
-                    .text_size(px(type_size(LABEL, s))).child(self.danmu_request_status.clone()))))
-            .child(column().gap(px(8. * s)).pt(px(10. * s))
-                .border_t_1().border_color(rgba(hairline()))
-                .child(button("live-network", if self.danmu_advanced {
-                    self.tr("− Connection options", "− 连接选项")
-                } else { self.tr("+ Connection options", "+ 连接选项") }, false, s)
-                    .h(px(30. * s)).justify_start().px_0()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.danmu_advanced = !this.danmu_advanced;
-                        cx.notify();
-                    })))
-                .when(self.danmu_advanced, |d| d.child(column().gap(px(8. * s))
-                    .child(div().font_weight(MEDIUM).child(self.tr("HTTP proxy (optional)", "HTTP 代理（可选）")))
-                    .child(Input::new(&self.danmu_proxy))
-                    .child(div().text_size(px(type_size(LABEL, s))).child(self.tr(
-                        "Leave blank for a direct connection. Apply changes to reconnect.",
-                        "留空则直接连接，修改后点击应用重新连接。",
-                    ))))))
-    }
-
     fn settings_panel(&self, s: f32, cx: &mut Context<Self>) -> AnyElement {
         // One level of navigation: the picker replaces the settings list rather
         // than floating over it, because the capsule's window is only as large as
@@ -2901,30 +2741,6 @@ impl Caps {
         if let Some(slot) = self.font_picker {
             return self.font_picker_panel(slot, s, cx);
         }
-        let navigation = row()
-            .gap(px(6. * s))
-            .pb(px(8. * s))
-            .border_b_1()
-            .border_color(rgba(hairline()))
-            .children(
-                [
-                    ("settings-general", false, self.tr("General", "常规")),
-                    ("settings-live", true, self.tr("Live chat", "直播互动")),
-                ]
-                .into_iter()
-                .map(|(id, live, label)| {
-                    button(id, label, self.settings_live_tab == live, s)
-                        .h(px(30. * s))
-                        .min_w(px(88. * s))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.settings_live_tab = live;
-                            this.settings_scroll.set_offset(point(px(0.), px(0.)));
-                            window.blur(cx);
-                            this.input_focused = false;
-                            cx.notify();
-                        }))
-                }),
-            );
         // A solid reading surface keeps dense settings legible over desktop content.
         let frame = column()
             .flex_1()
@@ -2936,21 +2752,7 @@ impl Caps {
             } else {
                 SURFACE_RAISED
             }))
-            .gap(px(12. * s))
-            .child(navigation);
-        if self.settings_live_tab {
-            let live = column()
-                .id("live-settings-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .pr(px(16. * s))
-                .track_scroll(&self.settings_scroll)
-                .child(self.danmu_settings(s, cx).flex_shrink_0());
-            return frame
-                .child(self.settings_scroll_area(live, s))
-                .into_any_element();
-        }
+            .gap(px(12. * s));
         let mut panel = column()
             .id("settings-scroll")
             .flex_1()
@@ -2971,7 +2773,7 @@ impl Caps {
                 &self.opacity_slider,
             ),
             (
-                self.tr("Volume", "音量"),
+                self.tr("CAPS volume", "内置音量"),
                 self.settings.volume,
                 &self.volume_slider,
             ),
@@ -2998,7 +2800,7 @@ impl Caps {
             ));
         }
         panel = panel.child(Self::setting_row(
-            self.tr("Mode", "模式"),
+            self.tr("CAPS mode", "内置模式"),
             s,
             row().flex_1().gap(px(6. * s)).children(
                 [
@@ -3208,8 +3010,7 @@ mod tests {
         assert!(width_for_lyric(want, 0.5) > width);
     }
 
-    /// The live light spends its whole cycle between 0 and 1, starting bright
-    /// and returning to bright after three breaths per record turn.
+    /// The light returns to full brightness after each pulse.
     #[test]
     fn the_live_light_breathes_between_its_limits() {
         for step in 0..36 {
@@ -3217,7 +3018,8 @@ mod tests {
             assert!((0. ..=1.).contains(&value), "breath {value} out of range");
         }
         assert!((breath(0.) - 1.).abs() < 0.001);
-        assert!((breath(1. / 6.) - 0.).abs() < 0.001);
+        assert!(breath(0.5).abs() < 0.001);
+        assert!((breath(1.) - 1.).abs() < 0.001);
     }
 
     /// The scroll rests at the start, reaches the end, rests there and returns,

@@ -9,8 +9,6 @@
 use gpui_kit::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-pub mod chat_resize;
-
 #[cfg(target_os = "windows")]
 mod mouse;
 
@@ -267,14 +265,6 @@ pub fn apply_region(window: &Window, geometry: Geometry, slack: f32) {
     let _ = (window, geometry, slack);
 }
 
-/// The chat window has its own rounded region, independent of capsule geometry.
-pub fn apply_chat_region(window: &Window, cx: &App, radius: f32) {
-    #[cfg(target_os = "windows")]
-    mouse::apply_chat_region(window, cx, radius);
-    #[cfg(not(target_os = "windows"))]
-    let _ = (window, cx, radius);
-}
-
 /// The cursor's screen position, in device pixels.
 pub fn cursor_position() -> Option<(f32, f32)> {
     #[cfg(target_os = "windows")]
@@ -318,16 +308,6 @@ pub fn move_window(window: &Window, cx: &App, origin: (f32, f32)) {
     {
         let _ = (window, cx, origin);
     }
-}
-
-/// Resize and reposition together so the edge opposite the pointer stays fixed.
-pub fn resize_chat_window(window: &Window, cx: &App, bounds: (f32, f32, f32, f32)) {
-    #[cfg(target_os = "windows")]
-    if let Some(handle) = mouse::window_handle(window) {
-        mouse::resize_window(cx, handle, bounds);
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = (window, cx, bounds);
 }
 
 /// The window's own size, in device pixels.
@@ -446,9 +426,8 @@ pub fn painted_insets(window: &Window, geometry: Geometry) -> Option<(f32, f32, 
 
 /// The arithmetic of [`painted_insets`], on its own so it can be tested.
 ///
-/// `BLEED` on every side, plus half the frame the system adds: the paint is the
-/// window's client area inset by that margin, whether the panel is open or not,
-/// because the panel is laid out with the same margin around it.
+/// The backing surface can be larger than the moving shape. Exclude the
+/// unused right and bottom space so a panel near an edge rises gradually.
 fn painted_insets_in(
     window: (f32, f32),
     client: (f32, f32),
@@ -458,11 +437,16 @@ fn painted_insets_in(
     let frame_x = ((window.0 - client.0) / 2.).max(0.);
     let frame_y = ((window.1 - client.1) / 2.).max(0.);
     let margin = geometry.bleed;
+    let bottom = if geometry.panel > 0. {
+        geometry.panel_top + geometry.panel
+    } else {
+        margin + geometry.header
+    };
     (
         frame_x + margin,
         frame_y + margin,
-        frame_x + margin,
-        frame_y + margin,
+        frame_x + (client.0 - margin - geometry.width).max(margin),
+        frame_y + (client.1 - bottom).max(margin),
     )
 }
 
@@ -664,15 +648,18 @@ mod tests {
             panel_top: header_height(0.),
             panel_radius: PANEL_RADIUS,
         };
-        let insets = painted_insets_in((420., 124.), (404., 108.), geometry);
+        let insets = painted_insets_in((452., 108.), (436., 92.), geometry);
         // 18 pt of margin plus 8 pt of frame, the same on every side: the paint
         // is the client area inset by the margin, panel or no panel.
         assert_eq!(insets, (26., 26., 26., 26.));
         // A client area that the layout had to squeeze still leaves the same
         // margin: what matters is where the paint ends, not how much room it was
         // given.
-        let insets = painted_insets_in((420., 116.), (404., 100.), geometry);
+        let insets = painted_insets_in((420., 104.), (404., 88.), geometry);
         assert_eq!(insets, (26., 26., 26., 26.));
+        // Extra room reserved for opening the panel never blocks movement.
+        let insets = painted_insets_in((512., 608.), (496., 592.), geometry);
+        assert_eq!(insets, (26., 26., 86., 526.));
     }
 
     #[test]

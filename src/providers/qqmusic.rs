@@ -32,8 +32,19 @@ fn client() -> Result<reqwest::Client, String> {
         .map_err(|err| format!("QQ Music client unavailable: {err}"))
 }
 
+enum SearchPurpose {
+    Playback,
+    Metadata,
+}
+
 pub async fn search(keywords: String, limit: u32) -> Result<Vec<QqMusicSong>, String> {
-    search_page(keywords, limit, 1).await
+    search_page(&keywords, limit, 1, SearchPurpose::Playback).await
+}
+
+/// The external player supplies the audio. A track can have public lyrics
+/// even when anonymous playback is unavailable.
+pub async fn search_metadata(keywords: &str, limit: u32) -> Result<Vec<QqMusicSong>, String> {
+    search_page(keywords, limit, 1, SearchPurpose::Metadata).await
 }
 
 pub async fn search_random(limit: u32) -> Result<Vec<QqMusicSong>, String> {
@@ -83,7 +94,7 @@ pub async fn search_random(limit: u32) -> Result<Vec<QqMusicSong>, String> {
             }
             let query = queries[(index + offset) % queries.len()];
             let remaining = target.saturating_sub(songs.len()).clamp(1, 99);
-            let batch = search_page(query.to_string(), remaining as u32, page).await?;
+            let batch = search_page(query, remaining as u32, page, SearchPurpose::Playback).await?;
             for song in batch {
                 if seen.insert(song.songmid.to_owned()) {
                     songs.push(song);
@@ -97,7 +108,12 @@ pub async fn search_random(limit: u32) -> Result<Vec<QqMusicSong>, String> {
     Ok(songs)
 }
 
-async fn search_page(keywords: String, limit: u32, page: u32) -> Result<Vec<QqMusicSong>, String> {
+async fn search_page(
+    keywords: &str,
+    limit: u32,
+    page: u32,
+    purpose: SearchPurpose,
+) -> Result<Vec<QqMusicSong>, String> {
     let keywords = keywords.trim();
     if keywords.is_empty() {
         return Ok(Vec::new());
@@ -117,21 +133,22 @@ async fn search_page(keywords: String, limit: u32, page: u32) -> Result<Vec<QqMu
         .json()
         .await
         .map_err(|err| format!("Invalid QQ Music search response: {err}"))?;
-    body.pointer("/data/song/list")
+    let songs = body
+        .pointer("/data/song/list")
         .and_then(Value::as_array)
-        .ok_or_else(|| "QQ Music returned no song results.".to_string())
-        .map(|songs| {
-            songs
-                .iter()
-                .filter(|song| {
-                    song.pointer("/pay/payplay")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(1)
-                        == 0
-                })
-                .filter_map(map_song)
-                .collect()
+        .ok_or_else(|| "QQ Music returned no song results.".to_string())?;
+    Ok(search_results(songs, purpose))
+}
+
+fn search_results(songs: &[Value], purpose: SearchPurpose) -> Vec<QqMusicSong> {
+    songs
+        .iter()
+        .filter(|song| {
+            matches!(purpose, SearchPurpose::Metadata)
+                || song.pointer("/pay/payplay").and_then(Value::as_i64) == Some(0)
         })
+        .filter_map(map_song)
+        .collect()
 }
 
 pub async fn lyric(songmid: &str) -> Result<String, String> {
@@ -299,5 +316,28 @@ pub async fn stream_url_with_media(songmid: &str, media_mid: &str) -> Result<Str
         Ok(path.to_string())
     } else {
         Ok(format!("{STREAM_HOST}{path}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn playback_filter_only_applies_to_player_searches() {
+        let songs = [
+            json!({"songmid":"free", "songname":"A", "pay":{"payplay":0}}),
+            json!({"songmid":"paid", "songname":"B", "pay":{"payplay":1}}),
+            json!({"songmid":"unknown", "songname":"C"}),
+            json!({"songname":"Missing ID"}),
+        ];
+        let playable = search_results(&songs, SearchPurpose::Playback);
+        assert_eq!(playable.len(), 1);
+        assert_eq!(playable[0].songmid, "free");
+        let metadata = search_results(&songs, SearchPurpose::Metadata);
+        assert_eq!(metadata.len(), 3);
+        assert_eq!(metadata[1].songmid, "paid");
+        assert_eq!(metadata[2].songmid, "unknown");
     }
 }

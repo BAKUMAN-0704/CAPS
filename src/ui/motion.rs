@@ -59,6 +59,15 @@ impl Motion {
             && now.saturating_duration_since(self.began) < self.duration
     }
 
+    /// The backing window covers both endpoints while the visible shape moves.
+    pub fn extent(&self, now: Instant) -> f32 {
+        if self.animating(now) {
+            self.from.max(self.to)
+        } else {
+            self.to
+        }
+    }
+
     /// Aim at a new value, keeping the current one so the motion can be
     /// reversed mid-flight. Returns whether the target actually changed.
     pub fn target(&mut self, target: f32, now: Instant) -> bool {
@@ -103,6 +112,19 @@ pub fn ease(t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn opening_and_closing_only_resize_the_surface_at_the_edges() {
+        let start = Instant::now();
+        let mut motion = Motion::with_durations(0., 260, 150);
+        motion.target(1., start);
+        for ms in 0..=260 {
+            assert_eq!(motion.extent(start + Duration::from_millis(ms)), 1.);
+        }
+        let closing = start + Duration::from_millis(300);
+        motion.target(0., closing);
+        assert_eq!(motion.extent(closing + Duration::from_millis(149)), 1.);
+        assert_eq!(motion.extent(closing + Duration::from_millis(150)), 0.);
+    }
     #[test]
     fn reversing_hover_preserves_current_geometry() {
         let start = Instant::now();

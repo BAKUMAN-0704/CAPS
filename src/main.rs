@@ -1,12 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod app;
-mod live;
 mod music;
 mod providers;
 mod tray;
 mod ui;
 
-use crate::{app::storage, live::bilibili_live, music::audio_spectrum, ui::windowing};
+use crate::{app::storage, music::audio_spectrum, ui::windowing};
 
 use gpui_kit::{
     component::{Root, Theme, ThemeMode},
@@ -14,7 +13,15 @@ use gpui_kit::{
 };
 
 fn main() {
-    bilibili_live::account::restore();
+    #[cfg(windows)]
+    let _instance = match storage::lock_instance() {
+        Ok(Some(guard)) => Some(guard),
+        Ok(None) => return,
+        Err(err) => {
+            log::warn!("CAPS: could not check for another instance: {err}");
+            None
+        }
+    };
     let Ok(runtime) = tokio::runtime::Runtime::new() else {
         log::error!("CAPS: could not start its async runtime, exiting");
         return;
@@ -100,5 +107,4 @@ fn main() {
     }
     drop(_runtime_guard);
     runtime.shutdown_timeout(std::time::Duration::from_secs(2));
-    live::archive::shutdown();
 }

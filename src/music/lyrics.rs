@@ -4,6 +4,12 @@ pub struct LyricLine {
     text: String,
 }
 
+impl LyricLine {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
 pub fn parse_lrc(text: &str) -> Vec<LyricLine> {
     let mut lines = Vec::new();
     // LRC offsets are milliseconds; positive values advance the lyrics.
@@ -41,12 +47,14 @@ pub fn parse_lrc(text: &str) -> Vec<LyricLine> {
     lines
 }
 
-pub fn current_lyric_line(lines: &[LyricLine], position: f64) -> Option<String> {
-    let index = lines.partition_point(|line| line.time <= position);
-    index
+pub fn current_index(lines: &[LyricLine], position: f64) -> Option<usize> {
+    lines
+        .partition_point(|line| line.time <= position)
         .checked_sub(1)
-        .and_then(|index| lines.get(index))
-        .map(|line| line.text.to_owned())
+}
+
+pub fn current_lyric_line(lines: &[LyricLine], position: f64) -> Option<&str> {
+    current_index(lines, position).map(|index| lines[index].text())
 }
 
 fn parse_lrc_time(text: &str) -> Option<f64> {
@@ -72,22 +80,19 @@ mod tests {
     fn parses_provider_lyrics_and_selects_current_line() {
         let lines = parse_lrc("[ti:Song]\n[00:00.00]Intro\n[00:01.50]Verse");
         assert_eq!(lines.len(), 2);
-        assert_eq!(current_lyric_line(&lines, 1.45).as_deref(), Some("Intro"));
-        assert_eq!(current_lyric_line(&lines, 1.5).as_deref(), Some("Verse"));
+        assert_eq!(current_lyric_line(&lines, 1.45), Some("Intro"));
+        assert_eq!(current_lyric_line(&lines, 1.5), Some("Verse"));
     }
 
     #[test]
     fn honors_offsets_anywhere_in_file_and_handles_backward_seeks() {
         let lines = parse_lrc("\u{feff}[00:02.00]First\n[00:05.00]Second\n[offset:1500]");
-        assert_eq!(current_lyric_line(&lines, 0.5).as_deref(), Some("First"));
-        assert_eq!(current_lyric_line(&lines, 3.5).as_deref(), Some("Second"));
-        assert_eq!(current_lyric_line(&lines, 1.).as_deref(), Some("First"));
+        assert_eq!(current_lyric_line(&lines, 0.5), Some("First"));
+        assert_eq!(current_lyric_line(&lines, 3.5), Some("Second"));
+        assert_eq!(current_lyric_line(&lines, 1.), Some("First"));
         let delayed = parse_lrc("[offset:-500]\n[00:01.00]Delayed");
         assert_eq!(current_lyric_line(&delayed, 1.49), None);
-        assert_eq!(
-            current_lyric_line(&delayed, 1.5).as_deref(),
-            Some("Delayed")
-        );
+        assert_eq!(current_lyric_line(&delayed, 1.5), Some("Delayed"));
     }
 
     #[test]
@@ -96,7 +101,7 @@ mod tests {
             "[00:01]Verse\n[00:03]\n[NaN:01]Bad\n[00:inf]Bad\n[00:60]Bad\n[00:05][00:07]Chorus",
         );
         assert_eq!(lines.len(), 4);
-        assert_eq!(current_lyric_line(&lines, 4.).as_deref(), Some(""));
-        assert_eq!(current_lyric_line(&lines, 7.).as_deref(), Some("Chorus"));
+        assert_eq!(current_lyric_line(&lines, 4.), Some(""));
+        assert_eq!(current_lyric_line(&lines, 7.), Some("Chorus"));
     }
 }

@@ -1,88 +1,45 @@
 <p align="center">
-  <img src="assets/brand.svg" alt="CAPS brand logo" width="600px" height = "100px">
+  <img src="assets/brand.svg" alt="CAPS" width="600" height="100">
 </p>
 
-<p align="center">
-  <strong>A lightweight always-on-top desktop music island for search, import, playback, and system status.</strong>
-</p>
+# CAPS desktop lyrics
 
-<p align="center">
-  <a href="README.md">中文</a>
-</p>
+[中文](README.md) · [Built-in player](docs/music-playback.md) · [Lyric timing](docs/lyric-timing.md)
 
-<p align="center">
-  <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-f74c00?logo=rust&logoColor=white">
-  <img alt="GPUI Kit" src="https://img.shields.io/badge/GPUI_Kit-Native-7df2ca">
-  <img alt="Windows" src="https://img.shields.io/badge/Windows-Desktop-0078d4?logo=windows11&logoColor=white">
-  <img alt="Audio" src="https://img.shields.io/badge/Audio-Rodio%20%2B%20CPAL-ff69b4">
-  <img alt="Spectrum" src="https://img.shields.io/badge/Spectrum-RustFFT-7df2ca">
-  <img alt="License" src="https://img.shields.io/badge/License-MIT-white">
-</p>
+Play a track in your usual Windows music app. CAPS follows the current system media session through SMTC and shows the album cover and current lyric in a floating capsule. Hover and open **Lyrics** to see two lines on either side and the playback position.
 
-**CAPS** means **Catch All Possible Sources**, and also **capsule**. System stats while idle; lyrics, artwork, and spectrum while playing. Hover to expand.
+## Using CAPS
 
-<p align="center">
-  <a href="https://github.com/ref42/CAPS/releases/latest"><strong>Download for Windows</strong></a> ·
-  <a href="docs/music-playback.md">Music and search guide</a> ·
-  <a href="docs/bilibili-live-danmu.md">Live chat guide</a>
-</p>
+1. Run `CAPS-Lyrics.exe` (or `caps.exe` if built locally). System following is on by default. The initial interface is Chinese. Choose **设置 → 语言 → 英语** for English.
+2. Enable Windows media controls in your player and start a song. CAPS shows the title while looking up lyrics and during instrumental gaps.
+3. Hover over the capsule to skip back, play or pause, skip forward or stop the current player. Unsupported buttons are dimmed. If the player supports seeking, drag the progress bar and release it to jump to a new position.
+4. If the player omits the timeline, scroll the lyrics manually. Use **Retry** to repeat a lookup or **Stop following** to stop reading the session and looking up lyrics. CAPS remembers this preference.
 
-## Search, queue, play
+Shift-drag the capsule to move it, click its tray icon to hide or show it, and right-click the capsule to quit. Size, opacity and fonts are adjustable in Settings. This version runs one instance per user. Quit all older copies before upgrading.
 
-Search NetEase, QQ Music, KuGou, and Qishui together, or load local music. Online tracks play while downloading. Screenshots show the Chinese interface; English is available in Settings.
+## Sources and privacy
 
-<table>
-  <tr>
-    <th>Search across platforms</th>
-    <th>Playback queue</th>
-  </tr>
-  <tr>
-    <td><img src="assets/screenshots/search.png" alt="Hello Adele qq search with QQ Music results first" width="440"></td>
-    <td><img src="assets/screenshots/queue.png" alt="Playing track, queue, repeat mode, and JSON import and export controls" width="440"></td>
-  </tr>
-</table>
+CAPS sends the title, artist and available album and duration to lyric providers. It tries LRCLIB and NetEase Music first, then QQ Music and KuGou. The lookup sends no audio. Sessions marked as video or images are skipped. An app that omits its media type may still supply a title. Coverage depends on metadata, connectivity and the recording.
 
-- Search with `song [artist] [platform]`, such as `Hello Adele qq`. The preferred platform comes first; other results remain.
-- Platforms: `netease` / `kugou` / `qq` / `qishui`, or their Chinese names. Artist and platform are optional.
-- Select a search result to queue it; select a queued track to play. Choose in order, repeat all, repeat one, or shuffle.
-- Adding the same song again moves its existing entry to the bottom without duplicating it or interrupting playback. A compact playing banner keeps the current song easy to find and offers a one-click jump to its row.
-- Click **Export**, then click, drag, or Shift-click to select songs; **Select all** / **Deselect all** are also available. Drag near an edge to scroll. Save as JSON; import appends new tracks and skips duplicates. Files contain metadata, not audio.
+The cover stays still during playback. CAPS prefers the image supplied by the player through SMTC. When a Spotify thumbnail has a logo below the album art separated by a transparent gap, CAPS displays just the album square. Ordinary covers are unchanged.
 
-## Make it yours, bring in your live chat
+If the image is missing or unreadable, CAPS uses the track metadata to look for a cover on QQ Music, NetEase Music and KuGou. A record icon appears when no image is available. CAPS keeps the last 24 playback covers in memory for quick reuse until you quit.
 
-<table>
-  <tr>
-    <th>General settings</th>
-    <th>Bilibili live chat</th>
-  </tr>
-  <tr>
-    <td><img src="assets/screenshots/settings.png" alt="Opacity, volume, capsule size, mode, language, and font settings" width="440"></td>
-    <td><img src="assets/screenshots/live-chat.png" alt="Bilibili room connection and viewer song-request settings" width="440"></td>
-  </tr>
-</table>
+## Built-in player
 
-Adjust size, opacity, and Latin/Chinese fonts. Connect a Bilibili room to show chat briefly in place of lyrics. Viewers can send `点歌 Hello Adele qq` to interrupt regular music and start the requested song immediately. Further requests wait in arrival order while a chat song is playing.
+Search NetEase, QQ Music, KuGou and Qishui or load a local folder. Click a result to queue it, then click a queue entry to play. The capsule controls the built-in player while a track is loaded, including while paused. Stopping the track restores the previous following preference. **Stop & follow system** on the Lyrics tab switches back immediately. The volume setting only affects the built-in player.
 
-## Get started
+## Development
 
-1. Download and run the Windows executable from [Releases](https://github.com/ref42/CAPS/releases/latest).
-2. Hover to expand → search or load local music → add to the queue → select a track to play.
-3. **Shift + left-drag** to reposition; move away to collapse; **right-click the capsule** to quit.
-
-Track availability depends on the provider. Local queues need the original audio files. The guides above cover source limitations, chat emotes, and request rules.
-
-<details>
-<summary>Development and contributions</summary>
-
-On Windows, install Rust and Visual Studio C++ Build Tools. CI uses nightly:
+Use Rust nightly, Visual Studio C++ Build Tools and the Windows SDK on Windows x64.
 
 ```powershell
-cargo +nightly run --locked
+rustup toolchain install nightly --profile minimal
+cargo +nightly test --locked --all-targets
 cargo +nightly build --release --locked
+.\target\release\caps.exe
 ```
 
-[Issues](https://github.com/ref42/CAPS/issues) are welcome; please discuss larger changes first. Thanks to the maintainers of GPUI Kit, Rodio, CPAL, RustFFT, and all open-source dependencies.
+To verify lyrics against online providers, run `cargo +nightly test --locked lookup_synced_lyrics_by_media_metadata -- --ignored`.
 
-</details>
-
-[MIT License](LICENSE)
+[Source layout](docs/source-layout.md) · [MIT License](LICENSE)

@@ -8,6 +8,6 @@ pub(crate) mod lyric_finder;
 pub(crate) mod lyrics;
 pub(crate) mod mode;
 pub(crate) mod queue_file;
-pub(crate) mod request_queue;
 pub(crate) mod search_query;
+pub(crate) mod smtc;
 pub(crate) mod track;

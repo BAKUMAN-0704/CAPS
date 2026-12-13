@@ -2,8 +2,8 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
 
-const RELEASE_API_URL: &str = "https://api.github.com/repos/ref42/CAPS/releases/latest";
-const RELEASE_PAGE_URL: &str = "https://github.com/ref42/CAPS/releases/latest";
+const RELEASE_API_URL: &str = "https://api.github.com/repos/BAKUMAN-0704/CAPS/releases/latest";
+const RELEASE_PAGE_URL: &str = "https://github.com/BAKUMAN-0704/CAPS/releases/latest";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReleaseUpdate {
@@ -122,8 +122,9 @@ async fn check_latest_release_from_redirect(
     let latest = normalize_version(&tag_name);
     if is_newer_version(&latest, current) {
         let asset_name = format!("CAPS-{tag_name}-windows-x64.exe");
-        let asset_url =
-            format!("https://github.com/ref42/CAPS/releases/download/{tag_name}/{asset_name}");
+        let asset_url = format!(
+            "https://github.com/BAKUMAN-0704/CAPS/releases/download/{tag_name}/{asset_name}"
+        );
         let asset_size = remote_content_length(client, &asset_url).await.unwrap_or(0);
         Ok(UpdateStatus::Available(ReleaseUpdate {
             current: current.to_string(),
